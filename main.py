@@ -13,6 +13,7 @@ from app.core.database import engine, get_db
 from app.models.finding import Base, Finding, CandidateFinding, FindingStatus, Severity
 from app.models.chain import AttackChain, AttackChainStep, ChainStatus, StepStatus
 from app.models.artifacts import Evidence, PocScript
+from app.models.engagement import Project, ScopeAsset, Authorization, ToolExecution
 from app.core.owasp import classify
 from app.core.scope_guard import ScopeGuard
 from app.core.scope_guard import RateLimiter, ScanWindowGuard, generate_signed_snapshot
@@ -285,9 +286,11 @@ from app.tools.nuclei_adapter import NucleiAdapter
 from app.tools.nikto_adapter import NiktoAdapter
 from app.tools.sqlmap_adapter import SqlmapAdapter
 from app.tools.testssl_adapter import TestsslAdapter
+from app.tools.katana_adapter import KatanaAdapter
 nuclei = NucleiAdapter(scope_guard)
 sqlmap = SqlmapAdapter(scope_guard)
 testssl = TestsslAdapter(scope_guard)
+katana = KatanaAdapter(scope_guard)
 
 @app.post("/scan/nuclei")
 async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
@@ -869,6 +872,9 @@ async def generate_report(target: str, format: str = "markdown",
     data = build_report_data(target, findings, chains, steps_by_chain, audits)
     if format == "json":
         return data
+    if format == "sarif":
+        from app.services.report_generator import render_sarif
+        return render_sarif(data)
     return PlainTextResponse(render_markdown(data), media_type="text/markdown")
 
 
@@ -1008,6 +1014,167 @@ async def rag_query(q: str, category: Optional[str] = None, n: int = 5):
 async def rag_add(text: str, category: str):
     """Add a payload to the repository."""
     return {"id": get_rag().add_payload(text, category), "category": category}
+
+
+# =========================================================================
+# Katana recon crawler, DB-backed projects/scope/authorization, tool_executions,
+# and the multi-agent orchestrator.
+# =========================================================================
+import time as _time
+
+
+@app.post("/scan/katana")
+async def scan_katana(target: str, depth: int = 2, db: AsyncSession = Depends(get_db)):
+    """Katana crawl (recon) — discovers endpoints under the target."""
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="katana",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+    if not rate_limiter.allow("katana", target):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+
+    t0 = _time.time()
+    findings = await asyncio.to_thread(katana.execute, target, depth)
+    err = bool(findings and findings[0].get("error"))
+    db.add(ToolExecution(tool_name="katana", target=target,
+                         status="ERROR" if err else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=0 if err else len(findings),
+                         summary=(findings[0]["error"] if err else f"{len(findings)} endpoints")[:500]))
+    await db.commit()
+    if err:
+        raise HTTPException(status_code=502, detail=findings[0]["error"])
+    return {"target": target, "count": len(findings),
+            "endpoints": [f["url"] for f in findings]}
+
+
+# --- DB-backed projects / scope / authorization (spec Module 1) ---
+class ProjectIn(BaseModel):
+    name: str
+    description: Optional[str] = None
+
+
+@app.post("/projects")
+async def create_project(body: ProjectIn, db: AsyncSession = Depends(get_db)):
+    pid = str(uuid.uuid4())
+    db.add(Project(project_id=pid, name=body.name, description=body.description))
+    await db.commit()
+    return {"project_id": pid, "name": body.name}
+
+
+@app.get("/projects")
+async def list_projects(db: AsyncSession = Depends(get_db)):
+    rows = (await db.execute(select(Project).order_by(Project.id.desc()))).scalars().all()
+    return [{"project_id": p.project_id, "name": p.name, "description": p.description,
+             "created_at": p.created_at} for p in rows]
+
+
+class ScopeAssetIn(BaseModel):
+    asset: str
+    asset_type: str = "url"
+    in_scope: bool = True
+
+
+@app.post("/projects/{project_id}/scope")
+async def add_scope_asset(project_id: str, body: ScopeAssetIn,
+                          db: AsyncSession = Depends(get_db)):
+    db.add(ScopeAsset(project_id=project_id, asset=body.asset,
+                      asset_type=body.asset_type, in_scope=body.in_scope))
+    await db.commit()
+    return {"project_id": project_id, "asset": body.asset, "in_scope": body.in_scope}
+
+
+@app.get("/projects/{project_id}/scope")
+async def list_scope(project_id: str, db: AsyncSession = Depends(get_db)):
+    rows = (await db.execute(
+        select(ScopeAsset).where(ScopeAsset.project_id == project_id)
+    )).scalars().all()
+    return [{"asset": a.asset, "type": a.asset_type, "in_scope": a.in_scope} for a in rows]
+
+
+class AuthorizationIn(BaseModel):
+    authorized_by: str
+    reference: Optional[str] = None
+    rps_limit: Optional[int] = None
+    note: Optional[str] = None
+
+
+@app.post("/projects/{project_id}/authorize")
+async def add_authorization(project_id: str, body: AuthorizationIn,
+                            db: AsyncSession = Depends(get_db)):
+    db.add(Authorization(project_id=project_id, authorized_by=body.authorized_by,
+                         reference=body.reference, rps_limit=body.rps_limit, note=body.note))
+    await db.commit()
+    return {"project_id": project_id, "authorized_by": body.authorized_by,
+            "reference": body.reference}
+
+
+@app.get("/tool-executions")
+async def list_tool_executions(db: AsyncSession = Depends(get_db)):
+    rows = (await db.execute(
+        select(ToolExecution).order_by(ToolExecution.id.desc()).limit(100)
+    )).scalars().all()
+    return [{"tool": t.tool_name, "target": t.target, "status": t.status,
+             "duration_ms": t.duration_ms, "findings": t.findings_count,
+             "summary": t.summary, "created_at": t.created_at} for t in rows]
+
+
+@app.post("/orchestrate")
+async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
+    """Multi-agent engagement: Recon -> VulnAnalysis -> ChainPlanner -> Bypass -> Report,
+    coordinated as distinct agents. Uses stored findings (run scans first for fresh data)."""
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+
+    from app.services.agents import (ReconAgent, VulnAnalysisAgent, ChainPlannerAgent,
+                                      BypassAgent, ReportAgent)
+    from app.tools.httpx_adapter import HttpxAdapter
+
+    t0 = _time.time()
+    results = []
+
+    recon = await asyncio.to_thread(ReconAgent(HttpxAdapter(scope_guard)).run, target)
+    results.append(recon)
+
+    findings = (await db.execute(
+        select(CandidateFinding).where(CandidateFinding.target.like(f"{target}%"))
+    )).scalars().all()
+    results.append(VulnAnalysisAgent().run(findings))
+
+    web_input = [{"risk": f.risk.value if f.risk else "Informational",
+                  "alert_name": f.alert_name, "param": f.param, "url": f.url}
+                 for f in sorted(findings, key=lambda f: _SEVERITY_RANK.get(f.risk, 9))[:25]]
+    chain_id = None
+    if web_input:
+        ca = await asyncio.to_thread(
+            ChainPlannerAgent(_get_chain_planner()).run, target, web_input)
+        results.append(ca)
+        if ca.status == "OK" and ca.data:
+            await save_chain_to_db(db, ca.data, target, source="orchestrator")
+            chain_id = ca.data.chain_id
+    results.append(BypassAgent().run("sqli"))
+
+    chains_n = (await db.execute(
+        select(func.count(AttackChain.id)).where(AttackChain.target.like(f"{target}%"))
+    )).scalar() or 0
+    results.append(ReportAgent().run({"findings": len(findings), "chains": chains_n}))
+
+    db.add(ToolExecution(tool_name="orchestrate", target=target, status="OK",
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=len(findings),
+                         summary=f"chain={chain_id}"))
+    await db.commit()
+    return {
+        "target": target,
+        "chain_id": chain_id,
+        "agents": [{"agent": r.agent, "role": r.role, "status": r.status,
+                    "summary": r.summary} for r in results],
+    }
 
 
 # --- Frontend (React + Cytoscape dashboard), served at /ui ---

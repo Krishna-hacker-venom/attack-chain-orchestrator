@@ -90,6 +90,8 @@ function App() {
   const [sel, setSel] = useState(null);
   const [report, setReport] = useState(null);
   const [err, setErr] = useState(null);
+  const [agentRun, setAgentRun] = useState(null);
+  const [orchestrating, setOrchestrating] = useState(false);
 
   const load = useCallback(() => {
     setErr(null);
@@ -97,6 +99,15 @@ function App() {
     api(`/report?target=${encodeURIComponent(target)}&format=json`).then(setReport).catch(e=>setErr("report: "+e));
   }, [target]);
   useEffect(() => { load(); }, []);
+
+  const runOrchestrate = useCallback(() => {
+    setOrchestrating(true); setErr(null); setAgentRun(null);
+    fetch(`/orchestrate?target=${encodeURIComponent(target)}`, { method: "POST" })
+      .then(r => r.ok ? r.json() : r.json().then(e => Promise.reject(e.detail || r.status)))
+      .then(d => { setAgentRun(d); load(); })
+      .catch(e => setErr("orchestrate: " + JSON.stringify(e)))
+      .finally(() => setOrchestrating(false));
+  }, [target, load]);
 
   const t = report?.totals;
   return (
@@ -107,10 +118,31 @@ function App() {
         <div style={{flex:1}} />
         <input type="text" value={target} onChange={e=>setTarget(e.target.value)} placeholder="target URL" />
         <button onClick={load}>Load</button>
+        <button onClick={runOrchestrate} disabled={orchestrating} style={{background:"#8a4bff"}}>
+          {orchestrating ? "Running agents…" : "🤖 Orchestrate"}
+        </button>
         <a className="ghost" style={{textDecoration:"none",padding:"8px 14px",border:"1px solid var(--line)",borderRadius:8}}
            href={`/report?target=${encodeURIComponent(target)}`} target="_blank">Report ↗</a>
+        <a className="ghost" style={{textDecoration:"none",padding:"8px 14px",border:"1px solid var(--line)",borderRadius:8}}
+           href={`/report?target=${encodeURIComponent(target)}&format=sarif`} target="_blank">SARIF ↗</a>
       </header>
       {err && <div className="err" style={{padding:"6px 20px"}}>{err}</div>}
+      {agentRun && (
+        <div className="panel" style={{margin:"0 14px 0 14px"}}>
+          <h2>Multi-Agent Run — chain {agentRun.chain_id ? agentRun.chain_id.slice(0,8) : "n/a"}</h2>
+          <table><thead><tr><th>Agent</th><th>Role</th><th>Status</th><th>Summary</th></tr></thead>
+            <tbody>
+              {agentRun.agents.map((a,i)=>(
+                <tr key={i}>
+                  <td>{a.agent}</td><td className="muted">{a.role}</td>
+                  <td><span className={"badge b-"+(a.status==="OK"?"ok":a.status==="ERROR"?"fail":"PENDING")}>{a.status}</span></td>
+                  <td>{a.summary}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
       <div className="wrap">
         <div className="panel">
           <h2>Chains ({chains.length})</h2>

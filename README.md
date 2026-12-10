@@ -80,13 +80,19 @@ program's scope and rules at all times.
 | `/candidate-findings/{id}/validate` | PATCH | Mark a finding VALIDATED/REJECTED |
 | `/candidate-findings/manual` | POST | Log a manually-discovered finding |
 
+| `/scan/katana?target=<url>&depth=2` | POST | Katana crawler (sandboxed); discovers endpoints for recon |
+
 ### Attack chains
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/chains/generate?target=<url>` | POST | Plan a chain from this target's stored findings (Groq) and persist it |
+| `/chains/generate?target=<url>` | POST | Plan a chain from this target's stored findings (LLM, capability-matrix-grounded) and persist it |
 | `/chains` | GET | List persisted chains (newest first) with step counts |
 | `/chains/{chain_id}` | GET | Full chain: metadata, ordered steps, raw YAML |
 | `/chains/{chain_id}/steps/{n}` | PATCH | Set a step's status; chain status rolls up automatically |
+| `/chains/{chain_id}/execute` | POST | Auto-execute every step with a matching adapter (scope re-checked per step), capture evidence, verify against `success_criteria` |
+| `/chains/{chain_id}/replan` | POST | Re-plan remaining steps after a failure, given which steps failed |
+| `/chains/{chain_id}/graph` | GET | NetworkX dependency graph of the chain's steps, Cytoscape-ready (nodes/edges/topological order) |
+| `/chains/{chain_id}/poc` | POST | Generate a Markdown PoC write-up from the chain's steps, stored in `poc_scripts` |
 | `/assets/chain?target=<url>` | POST | Build asset map then plan a chain from it |
 
 ### Authorization testing
@@ -94,10 +100,36 @@ program's scope and rules at all times.
 |---|---|---|
 | `/authz/idor-test` | POST | Replay one request as owner vs attacker identity; flags IDOR/BOLA (access-control bug scanners miss). Confirmed hits auto-log as findings. |
 
+### Evidence, PoC & bypass intelligence
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/evidence?chain_id=<id>` or `?target=<url>` | GET | List captured evidence (SHA-256 hashed) for a chain/target |
+| `/poc/{poc_id}` | GET | Retrieve a generated PoC (`&format=json` for structured) |
+| `/bypass/suggest?category=<sqli\|xss\|...>&detail=<text>` | POST | WAF/filter bypass technique suggestions |
+
+### RAG payload repository
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/rag/payloads/query?q=<text>&category=<cls>&n=5` | POST | Retrieve relevant attack payloads (ChromaDB, offline embedding) |
+| `/rag/payloads?text=<payload>&category=<cls>` | POST | Add a payload to the repository |
+
+### Multi-agent orchestration
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/orchestrate?target=<url>` | POST | Run the full agent roster (Recon → VulnAnalysis → ChainPlanner → Bypass → Report) against stored data for a target and persist any new chain |
+
+### Engagement / project management (spec Module 1)
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/projects` | POST / GET | Create / list engagement projects |
+| `/projects/{id}/scope` | POST / GET | Add / list DB-backed scope assets for a project |
+| `/projects/{id}/authorize` | POST | Record an authorization attestation for a project |
+| `/tool-executions` | GET | Audit log of tool runs (tool, target, status, duration, finding count) |
+
 ### Reporting
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/report?target=<url>` | GET | Markdown (or `&format=json`) report: findings + chains + evidence + audit trail for a target |
+| `/report?target=<url>` | GET | Markdown (default), `&format=json`, or `&format=sarif` (SARIF 2.1.0 for CI/security tooling) report: findings + chains + evidence + audit trail for a target |
 
 **Chain status roll-up:** a step is `PENDING → VALIDATED / REJECTED / FAILED`. When
 every step is `VALIDATED` the chain becomes `VALIDATED`; if any step is `FAILED`

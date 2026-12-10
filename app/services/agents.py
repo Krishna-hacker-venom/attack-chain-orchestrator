@@ -1,0 +1,99 @@
+"""
+app/services/agents.py
+
+Multi-agent orchestration layer (spec Section 5.1). Instead of one monolithic LLM
+call, work is split across named, single-responsibility agents coordinated by an
+Orchestrator. Each agent wraps an existing capability and reports its own status,
+so a full engagement runs as a transparent pipeline.
+
+Agents: Recon -> VulnAnalysis -> ChainPlanner -> (Bypass / PoC / Report helpers).
+The agents are thin and deterministic where possible; DB persistence stays in the
+API route that drives them.
+"""
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+
+@dataclass
+class AgentResult:
+    agent: str
+    role: str
+    status: str                 # OK / SKIPPED / ERROR
+    summary: str
+    data: Any = field(default=None, repr=False)
+
+
+class ReconAgent:
+    name, role = "ReconAgent", "Map the target's surface (live endpoints/tech)"
+
+    def __init__(self, httpx_adapter):
+        self.httpx = httpx_adapter
+
+    def run(self, target: str) -> AgentResult:
+        try:
+            res = self.httpx.execute(target)
+            if res and res[0].get("error"):
+                return AgentResult(self.name, self.role, "ERROR", res[0]["error"], res)
+            title = res[0].get("title") if res else None
+            return AgentResult(self.name, self.role, "OK",
+                               f"{len(res)} host(s) probed; title={title!r}", res)
+        except Exception as e:
+            return AgentResult(self.name, self.role, "ERROR", str(e))
+
+
+class VulnAnalysisAgent:
+    name, role = "VulnAnalysisAgent", "Collect/analyse candidate findings"
+
+    def run(self, findings: list) -> AgentResult:
+        if not findings:
+            return AgentResult(self.name, self.role, "SKIPPED", "no findings available", [])
+        highs = sum(1 for f in findings if (getattr(f, "risk", None)
+                    and getattr(f.risk, "value", "") == "High"))
+        return AgentResult(self.name, self.role, "OK",
+                           f"{len(findings)} findings ({highs} High)", findings)
+
+
+class ChainPlannerAgent:
+    name, role = "ChainPlannerAgent", "Turn findings into a multi-step attack chain"
+
+    def __init__(self, planner):
+        self.planner = planner
+
+    def run(self, target: str, web_findings: list) -> AgentResult:
+        try:
+            chain = self.planner.generate_chain_from_web_findings(target, web_findings)
+            ok = chain and chain.steps and "Failed" not in chain.steps[0].action
+            return AgentResult(self.name, self.role, "OK" if ok else "ERROR",
+                               f"{len(chain.steps)} step(s); objective={chain.objective!r}", chain)
+        except Exception as e:
+            return AgentResult(self.name, self.role, "ERROR", str(e))
+
+
+class BypassAgent:
+    name, role = "BypassAgent", "Suggest WAF/filter bypass techniques"
+
+    def run(self, category: Optional[str]) -> AgentResult:
+        from app.services.bypass import suggest_waf_bypass
+        r = suggest_waf_bypass(category)
+        return AgentResult(self.name, self.role, "OK",
+                           f"{len(r['techniques'])} techniques for {r['category']}", r)
+
+
+class ReportAgent:
+    name, role = "ReportAgent", "Assemble findings + chains into a report"
+
+    def run(self, totals: dict) -> AgentResult:
+        return AgentResult(self.name, self.role, "OK",
+                           f"{totals.get('findings', 0)} findings, {totals.get('chains', 0)} chains",
+                           totals)
+
+
+class Orchestrator:
+    """Coordinates the agent roster for a scoped engagement."""
+
+    ROSTER = [ReconAgent, VulnAnalysisAgent, ChainPlannerAgent, BypassAgent, ReportAgent]
+
+    @staticmethod
+    def roster() -> list[dict]:
+        return [{"agent": a.name, "role": a.role} for a in Orchestrator.ROSTER]
