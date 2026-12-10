@@ -64,6 +64,7 @@ program's scope and rules at all times.
 | `/scan/nuclei?target=<url>` | POST | Nuclei templates (sandboxed Docker) |
 | `/scan/nikto?target=<url>` | POST | Nikto web scan (sandboxed `ghcr.io/sullo/nikto`, JSON) |
 | `/scan/sqlmap?target=<url>` | POST | SQLMap detection-only, `--level=1 --risk=1` (sandboxed) |
+| `/scan/testssl?target=<host>` | POST | testssl.sh TLS/SSL scan (sandboxed); findings map to OWASP A02 |
 
 ### Findings
 | Endpoint | Method | Purpose |
@@ -85,6 +86,11 @@ program's scope and rules at all times.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/authz/idor-test` | POST | Replay one request as owner vs attacker identity; flags IDOR/BOLA (access-control bug scanners miss). Confirmed hits auto-log as findings. |
+
+### Reporting
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/report?target=<url>` | GET | Markdown (or `&format=json`) report: findings + chains + evidence + audit trail for a target |
 
 **Chain status roll-up:** a step is `PENDING → VALIDATED / REJECTED / FAILED`. When
 every step is `VALIDATED` the chain becomes `VALIDATED`; if any step is `FAILED`

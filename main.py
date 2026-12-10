@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
+from fastapi.responses import PlainTextResponse
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy import select, func
 import uuid
@@ -280,8 +281,10 @@ app.include_router(build_chain_router(scope_guard, rate_limiter, get_db, _build_
 from app.tools.nuclei_adapter import NucleiAdapter
 from app.tools.nikto_adapter import NiktoAdapter
 from app.tools.sqlmap_adapter import SqlmapAdapter
+from app.tools.testssl_adapter import TestsslAdapter
 nuclei = NucleiAdapter(scope_guard)
 sqlmap = SqlmapAdapter(scope_guard)
+testssl = TestsslAdapter(scope_guard)
 
 @app.post("/scan/nuclei")
 async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
@@ -444,6 +447,46 @@ async def scan_sqlmap(target: str, db: AsyncSession = Depends(get_db)):
         "findings_saved": len(saved),
         "findings": findings,
     }
+
+
+@app.post("/scan/testssl")
+async def scan_testssl(target: str, db: AsyncSession = Depends(get_db)):
+    """testssl.sh TLS/SSL scan (sandboxed). Findings map to OWASP A02."""
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="testssl",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+    if not rate_limiter.allow("testssl", target):
+        db.add(AuditLog(event_type="RATE_LIMIT", target=target, tool_name="testssl",
+                        result="REJECTED", reason="rate limit exceeded"))
+        await db.commit()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="testssl", result="ALLOWED"))
+    await db.commit()
+
+    findings = await asyncio.to_thread(testssl.execute, target)
+    if findings and findings[0].get("error"):
+        raise HTTPException(status_code=502, detail=findings[0]["error"])
+
+    _TESTSSL_SEV = {"low": Severity.LOW, "medium": Severity.MEDIUM,
+                    "high": Severity.HIGH, "critical": Severity.HIGH, "warn": Severity.INFO}
+    scan_id = str(uuid.uuid4())
+    saved = 0
+    for f in findings:
+        db.add(CandidateFinding(
+            scan_id=scan_id, target=target, source_tool="testssl",
+            alert_name=f.get("name", "TLS issue"), url=f.get("url", target), param=None,
+            risk=_TESTSSL_SEV.get(f.get("severity", ""), Severity.INFO), confidence=None,
+            owasp_category=classify(f),  # cwe/tags -> A02
+            affected_urls_count=1, raw_evidence=f.get("finding"),
+            status=FindingStatus.HYPOTHESIS,
+        ))
+        saved += 1
+    await db.commit()
+    return {"target": target, "scan_id": scan_id, "findings_saved": saved, "findings": findings}
 
 
 # =========================================================================
@@ -779,3 +822,40 @@ async def authz_idor_test(body: IdorTestInput, db: AsyncSession = Depends(get_db
         "flag": result.flag,
         "attacker_body_excerpt": result.attacker_body_excerpt,
     }
+
+
+# =========================================================================
+# Report Generator (spec Module 8): assemble a target's findings, chains and
+# audit trail into a Markdown (or JSON) pentest report.
+# =========================================================================
+from app.services.report_generator import build_report_data, render_markdown
+
+
+@app.get("/report")
+async def generate_report(target: str, format: str = "markdown",
+                          db: AsyncSession = Depends(get_db)):
+    like = f"{target}%"
+    findings = (await db.execute(
+        select(CandidateFinding).where(CandidateFinding.target.like(like))
+    )).scalars().all()
+    findings = sorted(findings, key=lambda f: _SEVERITY_RANK.get(f.risk, 9))
+
+    chains = (await db.execute(
+        select(AttackChain).where(AttackChain.target.like(like)).order_by(AttackChain.id.desc())
+    )).scalars().all()
+    steps_by_chain = {}
+    for c in chains:
+        steps_by_chain[c.chain_id] = (await db.execute(
+            select(AttackChainStep)
+            .where(AttackChainStep.chain_id == c.chain_id)
+            .order_by(AttackChainStep.step_number)
+        )).scalars().all()
+
+    audits = (await db.execute(
+        select(AuditLog).where(AuditLog.target.like(like))
+    )).scalars().all()
+
+    data = build_report_data(target, findings, chains, steps_by_chain, audits)
+    if format == "json":
+        return data
+    return PlainTextResponse(render_markdown(data), media_type="text/markdown")
