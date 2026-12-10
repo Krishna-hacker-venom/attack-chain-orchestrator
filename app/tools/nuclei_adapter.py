@@ -2,6 +2,7 @@ import json
 from typing import List, Dict
 from app.core.scope_guard import ScopeGuard
 from app.core.docker_sandbox import DockerSandbox
+from app.core.engagement import nuclei_flags
 
 class NucleiAdapter:
     def __init__(self, scope_guard: ScopeGuard):
@@ -16,7 +17,7 @@ class NucleiAdapter:
         self.scope_guard.validate_or_raise(target)
         args = ["-u", target, "-jsonl", "-silent", "-no-color",
                 "-t", "/root/nuclei-templates", "-no-mhe",
-                "-severity", severity, "-timeout", "10"]
+                "-severity", severity, "-timeout", "10"] + nuclei_flags()
         result = self.sandbox.run(args)
         if not result["ok"] and not result["stdout"]:
             return [{"error": result["stderr"] or "nuclei sandbox failed"}]

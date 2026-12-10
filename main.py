@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy import select, func
 import uuid
 
+from app.core.config import settings
 from app.core.database import engine, get_db
 from app.models.finding import Base, Finding, CandidateFinding, FindingStatus, Severity
 from app.models.chain import AttackChain, AttackChainStep, ChainStatus, StepStatus
@@ -31,7 +32,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Attack Chain Orchestrator", lifespan=lifespan)
 
-TEST_SCOPE = ["127.0.0.1/32", "localhost"]
+# Engagement scope comes from config (ENGAGEMENT_SCOPE), defaulting to the local lab.
+TEST_SCOPE = [s.strip() for s in settings.engagement_scope.split(",") if s.strip()] \
+    or ["127.0.0.1/32", "localhost"]
 scope_guard = ScopeGuard(TEST_SCOPE)
 rate_limiter = RateLimiter(max_calls=10, window_seconds=60)
 scan_window = ScanWindowGuard(0, 24)  # 24x7 by default
@@ -49,7 +52,8 @@ scan_status_store: dict = {}
 
 @app.get("/health")
 async def health():
-    return {"status": "ok"}
+    from app.core.engagement import describe
+    return {"status": "ok", "engagement": describe(), "scope": TEST_SCOPE}
 
 
 @app.post("/scan/nmap")

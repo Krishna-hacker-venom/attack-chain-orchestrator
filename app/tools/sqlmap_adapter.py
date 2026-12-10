@@ -2,6 +2,7 @@ import re
 from typing import List, Dict
 from app.core.scope_guard import ScopeGuard
 from app.core.docker_sandbox import DockerSandbox
+from app.core.engagement import sqlmap_flags
 
 
 class SqlmapAdapter:
@@ -31,7 +32,7 @@ class SqlmapAdapter:
             "--threads=1",
             "--output-dir=/tmp/sqlmap_output",
             "--disable-coloring",
-        ]
+        ] + sqlmap_flags()
         result = self.sandbox.run(args)
         if not result["ok"] and not result["stdout"]:
             return [{"error": result["stderr"] or "sqlmap sandbox failed"}]

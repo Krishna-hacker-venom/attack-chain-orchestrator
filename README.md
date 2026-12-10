@@ -38,6 +38,20 @@ If `LLM_*` are unset, it falls back to `GROQ_API_KEY` and Groq defaults. Groq-on
 request params (`reasoning_effort`, `reasoning_format`) are sent *only* when the
 base URL is Groq's, so other providers work unchanged.
 
+## Engagement Profile (authorized programs only)
+`ScopeGuard` confines every tool to an explicit allow-list. For an authorized
+engagement (e.g. a bug-bounty program you are enrolled in), set in `.env`:
+```bash
+ENGAGEMENT_SCOPE=app.example.com        # in-scope host(s)/CIDR(s), comma-separated
+ENGAGEMENT_RPS=5                        # request-rate cap the program requires
+ENGAGEMENT_HEADER=X-Program: your-user  # identification header required by the program
+```
+These propagate to the scanners automatically: `nuclei`/`httpx` get `-rate-limit`
++ `-H`, `sqlmap` gets `--headers` + an equivalent `--delay`. Wildcard subdomains
+are **not** implied — list each in-scope host explicitly. `GET /health` echoes the
+active profile. **You** run scans against your authorized scope; respect the
+program's scope and rules at all times.
+
 ## Core Endpoints
 
 ### Scanning (all scope-guarded, rate-limited, audited)

@@ -17,6 +17,16 @@ class Settings(BaseSettings):
     # ZAP adapter ke liye
     zap_base_url: str = "http://localhost:8090"
     zap_api_key: str = ""
+
+    # --- Engagement profile (authorized testing scope + program rules) ---
+    # ScopeGuard inhi hosts/CIDRs tak execution limit karta hai. Default: local lab.
+    # Ek authorized bug-bounty program ke liye .env mein set karo, e.g.:
+    #   ENGAGEMENT_SCOPE=app.aikido.dev
+    #   ENGAGEMENT_RPS=5
+    #   ENGAGEMENT_HEADER=X-Intigriti: your-username
+    engagement_scope: str = "127.0.0.1/32,localhost"
+    engagement_rps: int = 0            # 0 = no explicit cap (local lab); program ke liye e.g. 5
+    engagement_header: str = ""        # "Name: value" — har outbound scan request par bheja jayega
     
     class Config:
         env_file = ".env"

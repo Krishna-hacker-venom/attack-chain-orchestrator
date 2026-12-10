@@ -2,6 +2,7 @@ import json
 import subprocess
 from typing import List, Dict
 from app.core.scope_guard import ScopeGuard
+from app.core.engagement import httpx_flags
 
 HTTPX_BIN = "/usr/local/bin/httpx"  # full path: Python ke httpx package se conflict nahi
 
@@ -12,7 +13,8 @@ class HttpxAdapter:
     def execute(self, target: str) -> List[Dict]:
         self.scope_guard.validate_or_raise(target)
         cmd = [HTTPX_BIN, "-u", target, "-json", "-silent", "-no-color",
-               "-status-code", "-title", "-tech-detect", "-web-server", "-timeout", "10"]
+               "-status-code", "-title", "-tech-detect", "-web-server", "-timeout", "10"] \
+            + httpx_flags()
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=True)
         except subprocess.TimeoutExpired:
