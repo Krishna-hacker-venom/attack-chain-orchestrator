@@ -1,0 +1,68 @@
+# AI Attack Chain Orchestrator
+
+An automated pentesting pipeline that scans a target with OWASP ZAP, correlates and deduplicates findings, and uses an LLM (Groq) to generate a suggested attack chain.
+
+## Status: WORKING END-TO-END ✅
+Verified: ZAP scan → dedup → DB save → Groq AI chain generation, all successful.
+
+## Architecture
+- **FastAPI** backend (`main.py`) — orchestrates the pipeline via REST endpoints
+- **OWASP ZAP** (port 8090) — spider + active scan engine
+- **PostgreSQL** — stores candidate findings
+- **Groq API** (`openai/gpt-oss-20b`) — generates attack chain suggestions from findings
+- **Target**: OWASP Juice Shop (localhost:3000, Docker) — authorized educational target only
+
+## Prerequisites
+```bash
+# Start ZAP (manually installed, not via apt/docker)
+cd ~/ZAP_2.16.1
+nohup ./zap.sh -daemon -host 0.0.0.0 -port 8090 -config api.disablekey=true > ~/zap.log 2>&1 &
+
+# Start target
+docker start juice-shop
+
+# Start API server
+cd ~/attack-chain-orchestrator
+source .venv/bin/activate
+uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+## Core Endpoints
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/health` | GET | Health check |
+| `/scan/zap/full?target=<url>` | POST | Trigger full ZAP scan (spider + active scan) |
+| `/scan/zap/{scan_id}` | GET | Poll scan status; returns findings + AI chain when done |
+| `/candidate-findings` | GET | List all findings in DB |
+| `/candidate-findings/{id}/validate` | PATCH | Mark a finding VALIDATED/REJECTED |
+| `/candidate-findings/manual` | POST | Log a manually-discovered finding |
+
+## Pipeline Flow
+1. `POST /scan/zap/full` triggers a background task
+2. ZAP spider crawls the target (timeout: 600s)
+3. ZAP active scan tests found endpoints (timeout: 3600s)
+4. Raw findings are deduplicated and filtered by severity (`finding_correlator.py`)
+5. Deduplicated findings saved to Postgres as `CandidateFinding` rows
+6. High/Medium findings sent to Groq, which returns a suggested multi-step attack chain
+7. Result (findings + chain) cached in-memory, retrievable via `/scan/zap/{scan_id}`
+
+## Known Operational Gotchas
+1. **Never restart uvicorn while a ZAP scan is in progress.** ZAP keeps running independently; orphaned scans pile up and slow down/stall future scans. If this happens, reset ZAP with:
+   ```bash
+   curl -s "http://localhost:8090/JSON/core/action/newSession/?name=&overwrite=true"
+   ```
+2. Only one `main.py` should exist (root, not `app/main.py`) — `uvicorn main:app` loads the root file.
+3. All blocking calls inside async endpoints/background tasks must use `await asyncio.to_thread(...)`.
+4. New SQLAlchemy model fields require manual `DROP TABLE` + recreate (no auto-migration).
+5. Always `python3 -m py_compile <file>.py` after manual edits before restarting.
+6. Server restart: `pkill -f uvicorn; sleep 2; uvicorn main:app --host 0.0.0.0 --port 8000 --reload`
+
+## Manual Validation (Juice Shop)
+As a real-world validation of the AI-suggested chain, the following was manually confirmed:
+- **Finding #9** (CSP Header Not Set) — validated via curl, no CSP header on `/` and `/sitemap.xml`
+- **Finding #15** (Directory Listing Enabled) — discovered via `robots.txt` → `/ftp` directory listing exposing sensitive files (a known Juice Shop CTF challenge area, not introduced by this tool)
+
+Further manual exploitation (KDBX credential recovery, XSS, session hijacking, IDOR) was intentionally **not pursued further** — out of scope for this project; can be revisited in a future live-environment testing exercise.
+
+## Security Note
+Rotate the Groq API key in `.env` before sharing this project or its logs, since it was exposed in a terminal screenshot during development.

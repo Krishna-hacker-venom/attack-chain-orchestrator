@@ -1,0 +1,379 @@
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import select
+import uuid
+
+from app.core.database import engine, get_db
+from app.models.finding import Base, Finding, CandidateFinding, FindingStatus, Severity
+from app.models.chain import AttackChain, AttackChainStep, ChainStatus, StepStatus
+from app.core.owasp import classify
+from app.core.scope_guard import ScopeGuard
+from app.core.scope_guard import RateLimiter, ScanWindowGuard, generate_signed_snapshot
+from app.models.audit import AuditLog
+from app.tools.nmap_adapter import NmapAdapter
+
+from app.services.chain_planner import ChainPlanner
+from app.services.chain_persistence import save_chain_to_db
+from app.services.finding_correlator import correlate_and_filter
+from app.services.zap_adapter import ZapAdapter
+
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+    await engine.dispose()
+
+
+app = FastAPI(title="Attack Chain Orchestrator", lifespan=lifespan)
+
+TEST_SCOPE = ["127.0.0.1/32", "localhost"]
+scope_guard = ScopeGuard(TEST_SCOPE)
+rate_limiter = RateLimiter(max_calls=10, window_seconds=60)
+scan_window = ScanWindowGuard(0, 24)  # 24x7 by default
+nmap = NmapAdapter(scope_guard)
+zap_adapter = ZapAdapter()
+
+# Background task ke liye apna session maker (request-scoped Depends(get_db)
+# background task ke andar kaam nahi karega, kyunki request khatam hone ke
+# saath wo session close ho jaati hai)
+async_session_maker = async_sessionmaker(engine, expire_on_commit=False)
+
+# In-memory scan status tracker (production mein isko DB/Redis mein daalna behtar hoga)
+scan_status_store: dict = {}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/scan/nmap")
+async def run_nmap_and_save(target: str, ports: str = "22,80,443,8080", db: AsyncSession = Depends(get_db)):
+    findings_data = nmap.execute(target, ports)
+
+    saved = []
+    for data in findings_data:
+        if "error" in data:
+            continue
+        finding = Finding(
+            host=data["host"],
+            port=data["port"],
+            protocol=data["protocol"],
+            service=data["service"]
+        )
+        db.add(finding)
+        saved.append(finding)
+
+    await db.flush()
+    return {"saved_count": len(saved), "target": target}
+
+
+@app.get("/findings")
+async def list_findings(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Finding))
+    return result.scalars().all()
+
+
+@app.post("/scan/nmap/chain")
+async def run_nmap_and_generate_chain(target: str, ports: str = "22,80,443,8080"):
+    findings_data = nmap.execute(target, ports)
+    planner = ChainPlanner()
+    chain = planner.generate_chain(target, findings_data)
+    return chain
+
+
+# ─────────────────────────────────────────────
+# ZAP scan pipeline
+# ─────────────────────────────────────────────
+
+@app.post("/scan/zap/full")
+async def trigger_zap_scan(target: str, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+    scope_guard.validate_or_raise(target)
+
+    if not scan_window.check_scan_window():
+        db.add(AuditLog(event_type="SCAN_WINDOW", target=target, tool_name="zap",
+                         result="REJECTED", reason="Outside allowed scan window"))
+        await db.commit()
+        raise HTTPException(status_code=403, detail="Scanning is not allowed at this time.")
+
+    if not rate_limiter.allow("zap", target):
+        db.add(AuditLog(event_type="RATE_LIMIT", target=target, tool_name="zap",
+                         result="REJECTED", reason="Rate limit exceeded"))
+        await db.commit()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded for this target.")
+
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="zap",
+                     result="ALLOWED", reason="Passed scope, rate-limit, and scan-window checks"))
+    await db.commit()
+
+    scan_id = str(uuid.uuid4())
+    scan_status_store[scan_id] = {"status": "running", "target": target}
+
+    background_tasks.add_task(run_zap_scan_pipeline, scan_id, target)
+    return {"scan_id": scan_id, "status": "started", "target": target}
+
+
+@app.get("/scan/zap/{scan_id}")
+async def get_zap_scan_status(scan_id: str):
+    result = scan_status_store.get(scan_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="scan_id not found")
+    return result
+
+
+async def run_zap_scan_pipeline(scan_id: str, target: str):
+    try:
+        # ZapAdapter sync hai, FastAPI BackgroundTasks ise threadpool mein chalata hai
+        # raw = zap_adapter.run_full_scan(target)
+        raw = await asyncio.to_thread(zap_adapter.run_full_scan, target)
+        print(f"[{scan_id}] Total findings: {len(raw)}")
+
+        result = correlate_and_filter(raw)
+        print(f"[{scan_id}] Deduped: {len(result['to_save'])}, "
+              f"Chain-plan eligible: {len(result['to_chain_plan'])}")
+
+        # DB mein save karo
+        async with async_session_maker() as db:
+            for f in result["to_save"]:
+                cf = CandidateFinding(
+                    scan_id=scan_id,
+                    target=target,
+                    source_tool="zap",
+                    alert_name=f["name"],
+                    risk=Severity(f["risk"]),
+                    confidence=f.get("confidence"),
+                    url=f["url"],
+                    param=f.get("param"),
+                    affected_urls_count=len(f.get("affected_urls", [f["url"]])),
+                    raw_evidence=f.get("evidence"),
+                    owasp_category=classify(f),
+                    status=FindingStatus.HYPOTHESIS,
+                )
+                db.add(cf)
+            await db.commit()
+
+        # Sirf High/Medium ko chain planner ko bhejo
+        chain = None
+        if result["to_chain_plan"]:
+            planner = ChainPlanner()
+            chain = planner.generate_chain_from_web_findings(target, result["to_chain_plan"])
+            if chain:
+                async with async_session_maker() as chain_db:
+                    await save_chain_to_db(chain_db, chain, target, source="zap_pipeline")
+                    await chain_db.commit()
+
+        scan_status_store[scan_id] = {
+            "status": "completed",
+            "target": target,
+            "total_raw": len(raw),
+            "deduped_count": len(result["to_save"]),
+            "chain_plan_count": len(result["to_chain_plan"]),
+            "chain": chain.model_dump() if chain else None,
+        }
+
+    except Exception as e:
+        print(f"[{scan_id}] ERROR: {e}")
+        scan_status_store[scan_id] = {"status": "failed", "target": target, "error": str(e)}
+
+
+@app.get("/candidate-findings")
+async def list_candidate_findings(db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(CandidateFinding))
+    return result.scalars().all()
+
+from pydantic import BaseModel
+from typing import Optional
+
+
+class ValidationUpdate(BaseModel):
+    status: str  # "VALIDATED" or "REJECTED"
+    note: Optional[str] = None
+
+
+@app.patch("/candidate-findings/{finding_id}/validate")
+async def validate_finding(finding_id: int, update: ValidationUpdate, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(CandidateFinding).where(CandidateFinding.id == finding_id))
+    finding = result.scalar_one_or_none()
+
+    if not finding:
+        raise HTTPException(status_code=404, detail="Finding not found")
+
+    try:
+        finding.status = FindingStatus(update.status)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="status must be VALIDATED or REJECTED")
+
+    await db.commit()
+    await db.refresh(finding)
+    return finding
+
+
+class ManualFindingInput(BaseModel):
+    target: str
+    source_tool: str = "manual"
+    alert_name: str
+    url: str
+    risk: str
+    confidence: Optional[str] = None
+    param: Optional[str] = None
+    raw_evidence: Optional[str] = None
+    status: str = "HYPOTHESIS"
+
+
+@app.post("/candidate-findings/manual")
+async def add_manual_finding(finding: ManualFindingInput, db: AsyncSession = Depends(get_db)):
+    cf = CandidateFinding(
+        scan_id="manual",
+        target=finding.target,
+        source_tool=finding.source_tool,
+        alert_name=finding.alert_name,
+        url=finding.url,
+        param=finding.param,
+        risk=Severity(finding.risk),
+        confidence=finding.confidence,
+        affected_urls_count=1,
+        raw_evidence=finding.raw_evidence,
+        status=FindingStatus(finding.status),
+    )
+    db.add(cf)
+    await db.commit()
+    await db.refresh(cf)
+    return cf
+
+
+# --- Module 2: Recon Engine ---
+from app.tools.httpx_adapter import HttpxAdapter
+from app.tools.subfinder_adapter import SubfinderAdapter
+from app.tools.recon_router import build_recon_router
+app.include_router(build_recon_router(scope_guard, rate_limiter, get_db, HttpxAdapter(scope_guard), SubfinderAdapter(scope_guard)))
+
+
+# --- Module 3: Unified Asset Map ---
+from app.tools.asset_router import build_asset_router
+app.include_router(build_asset_router(scope_guard, rate_limiter, get_db, nmap, HttpxAdapter(scope_guard)))
+
+
+# --- Module 3b: Chain from Asset Map ---
+from app.tools.chain_router import build_chain_router
+import httpx as _httpx_client
+
+async def _build_asset_map_via_http(target: str, ports: str, db):
+    # Reuse /assets/map logic over loopback, taaki ek hi code path rahe
+    async with _httpx_client.AsyncClient(base_url="http://127.0.0.1:8000", timeout=180) as c:
+        r = await c.post("/assets/map", params={"target": target, "ports": ports})
+        r.raise_for_status()
+        return r.json()
+
+app.include_router(build_chain_router(scope_guard, rate_limiter, get_db, _build_asset_map_via_http))
+
+
+# --- Module 3: Nuclei (sandboxed) ---
+from app.tools.nuclei_adapter import NucleiAdapter
+from app.tools.nikto_adapter import NiktoAdapter
+nuclei = NucleiAdapter(scope_guard)
+
+@app.post("/scan/nuclei")
+async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
+                     db: AsyncSession = Depends(get_db)):
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="nuclei",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+    if not rate_limiter.allow("nuclei", target):
+        db.add(AuditLog(event_type="RATE_LIMIT", target=target, tool_name="nuclei",
+                        result="REJECTED", reason="rate limit exceeded"))
+        await db.commit()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="nuclei", result="ALLOWED"))
+    await db.commit()
+
+    findings = await asyncio.to_thread(nuclei.execute, target, severity)
+
+    _NUCLEI_SEVERITY_MAP = {
+        "info": Severity.INFO,
+        "low": Severity.LOW,
+        "medium": Severity.MEDIUM,
+        "high": Severity.HIGH,
+        "critical": Severity.HIGH,  # Severity enum has no CRITICAL; folded into HIGH
+    }
+    scan_id = str(uuid.uuid4())
+    for f in findings:
+        cf = CandidateFinding(
+            scan_id=scan_id,
+            target=target,
+            source_tool="nuclei",
+            alert_name=f.get("name") or f.get("template_id", "unknown"),
+            url=f.get("matched_at", target),
+            param=None,
+            risk=_NUCLEI_SEVERITY_MAP.get(str(f.get("severity", "")).lower(), Severity.INFO),
+            confidence=None,
+            owasp_category=classify(f),
+            affected_urls_count=1,
+            raw_evidence=f.get("description"),
+            status=FindingStatus.HYPOTHESIS,
+        )
+        db.add(cf)
+    await db.commit()
+
+    return {"target": target, "scan_id": scan_id, "count": len(findings), "findings": findings}
+
+
+@app.post("/scan/nikto")
+async def scan_nikto(target: str, db: AsyncSession = Depends(get_db)):
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="nikto",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+    if not rate_limiter.allow("nikto", target):
+        db.add(AuditLog(event_type="RATE_LIMIT", target=target, tool_name="nikto",
+                        result="REJECTED", reason="rate limit exceeded"))
+        await db.commit()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="nikto", result="ALLOWED"))
+    await db.commit()
+
+    adapter = NiktoAdapter()
+    result = await asyncio.to_thread(adapter.execute, target)
+
+    if not result["ok"]:
+        raise HTTPException(status_code=502, detail=result.get("error") or "nikto scan failed")
+
+    scan_id = str(uuid.uuid4())
+    saved = []
+    for finding in result["findings"]:
+        cf = CandidateFinding(
+            scan_id=scan_id,
+            target=target,
+            source_tool="nikto",
+            alert_name=finding["id"],
+            url=finding["url"],
+            param=None,
+            risk=Severity.INFO,
+            confidence=None,
+            owasp_category=classify({
+                "tags": finding["tags"],
+                "name": finding["message"],
+            }),
+            affected_urls_count=1,
+            raw_evidence=finding["message"],
+        )
+        db.add(cf)
+        saved.append(cf)
+
+    await db.commit()
+    return {
+        "target": target,
+        "findings_saved": len(saved),
+        "raw_stdout_excerpt": result["raw_stdout"][:2000],
+    }
