@@ -27,6 +27,13 @@ source .venv/bin/activate
 uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
+## Frontend (dashboard)
+A React + Cytoscape.js dashboard is served by the API at **`/ui/`** (open
+`http://localhost:8000/ui/`). It shows the findings dashboard (severity/OWASP
+tiles + table), the chain list, and an interactive attack-graph per chain, plus a
+link to the Markdown report. It is build-free (React + Cytoscape via CDN), so no
+`npm`/build step is needed — just run the API.
+
 ## LLM Configuration (bring your own API)
 The chain planner uses any OpenAI-compatible API. Set these in `.env` (no code change needed):
 ```bash

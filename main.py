@@ -2,6 +2,8 @@ import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
 from fastapi.responses import PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+import os as _os
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy import select, func
 import uuid
@@ -1006,3 +1008,9 @@ async def rag_query(q: str, category: Optional[str] = None, n: int = 5):
 async def rag_add(text: str, category: str):
     """Add a payload to the repository."""
     return {"id": get_rag().add_payload(text, category), "category": category}
+
+
+# --- Frontend (React + Cytoscape dashboard), served at /ui ---
+_FRONTEND_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "frontend")
+if _os.path.isdir(_FRONTEND_DIR):
+    app.mount("/ui", StaticFiles(directory=_FRONTEND_DIR, html=True), name="ui")
