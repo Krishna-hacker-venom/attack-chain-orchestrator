@@ -275,7 +275,9 @@ app.include_router(build_chain_router(scope_guard, rate_limiter, get_db, _build_
 # --- Module 3: Nuclei (sandboxed) ---
 from app.tools.nuclei_adapter import NucleiAdapter
 from app.tools.nikto_adapter import NiktoAdapter
+from app.tools.sqlmap_adapter import SqlmapAdapter
 nuclei = NucleiAdapter(scope_guard)
+sqlmap = SqlmapAdapter(scope_guard)
 
 @app.post("/scan/nuclei")
 async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
@@ -376,4 +378,65 @@ async def scan_nikto(target: str, db: AsyncSession = Depends(get_db)):
         "target": target,
         "findings_saved": len(saved),
         "raw_stdout_excerpt": result["raw_stdout"][:2000],
+    }
+
+
+@app.post("/scan/sqlmap")
+async def scan_sqlmap(target: str, db: AsyncSession = Depends(get_db)):
+    """SQLMap DETECTION-only scan (--level=1 --risk=1, no dump/shell).
+    target: full URL with a query parameter, e.g. http://host/rest/products/search?q=test"""
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="sqlmap",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+    if not rate_limiter.allow("sqlmap", target):
+        db.add(AuditLog(event_type="RATE_LIMIT", target=target, tool_name="sqlmap",
+                        result="REJECTED", reason="rate limit exceeded"))
+        await db.commit()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="sqlmap", result="ALLOWED"))
+    await db.commit()
+
+    findings = await asyncio.to_thread(sqlmap.execute, target)
+
+    # Adapter signals a sandbox-level failure as a single {"error": ...} entry.
+    if findings and findings[0].get("error"):
+        raise HTTPException(status_code=502, detail=findings[0]["error"])
+
+    scan_id = str(uuid.uuid4())
+    saved = []
+    for f in findings:
+        evidence = "; ".join(
+            part for part in (
+                f.get("injection_type"),
+                f.get("title"),
+                f.get("payload"),
+            ) if part
+        )
+        cf = CandidateFinding(
+            scan_id=scan_id,
+            target=target,
+            source_tool="sqlmap",
+            alert_name=f.get("name", "SQL Injection"),
+            url=target,
+            param=f.get("parameter"),
+            risk=Severity.HIGH,
+            confidence=None,
+            owasp_category=classify(f),
+            affected_urls_count=1,
+            raw_evidence=evidence or None,
+            status=FindingStatus.HYPOTHESIS,
+        )
+        db.add(cf)
+        saved.append(cf)
+
+    await db.commit()
+    return {
+        "target": target,
+        "scan_id": scan_id,
+        "findings_saved": len(saved),
+        "findings": findings,
     }
