@@ -11,6 +11,8 @@ try:
 except Exception:  # config import issues shouldn't hard-crash the planner module
     _settings = None
 
+from app.core.capability_matrix import matrix_as_prompt_context
+
 load_dotenv()
 
 
@@ -117,7 +119,7 @@ class ChainPlanner:
             response = self.client.chat.completions.create(
                 model=self.model_name,
                 messages=[
-                    {"role": "system", "content": "You are an offensive security expert that outputs JSON."},
+                    {"role": "system", "content": "You are an offensive security expert that outputs JSON.\n\n" + matrix_as_prompt_context()},
                     {"role": "user", "content": prompt}
                 ],
                 response_format={"type": "json_object"},
@@ -217,7 +219,7 @@ class ChainPlanner:
             response = self.client.chat.completions.create(
                 model=self.model_name,
                 messages=[
-                    {"role": "system", "content": "You are an offensive security expert that outputs JSON."},
+                    {"role": "system", "content": "You are an offensive security expert that outputs JSON.\n\n" + matrix_as_prompt_context()},
                     {"role": "user", "content": prompt}
                 ],
                 response_format={"type": "json_object"},
@@ -265,3 +267,76 @@ class ChainPlanner:
                     reason=str(e)
                 )]
             )
+
+    # ------------------------------------------------------------------ #
+    def _run_prompt(self, target: str, prompt: str) -> "ChainResponse":
+        """Shared LLM call + parse + fallback (used by replan_chain)."""
+        content = None
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model_name,
+                messages=[
+                    {"role": "system", "content": "You are an offensive security expert that outputs JSON.\n\n" + matrix_as_prompt_context()},
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.3,
+                max_completion_tokens=4096,
+                **self._provider_extra_kwargs(),
+            )
+            content = response.choices[0].message.content
+            if not content:
+                raise ValueError("Groq ne khaali response bheja.")
+            cleaned = content.strip()
+            if cleaned.startswith("```"):
+                cleaned = cleaned.strip("`")
+                if cleaned.lower().startswith("json"):
+                    cleaned = cleaned[4:].strip()
+            parsed = ChainResponse.model_validate_json(cleaned)
+            parsed.chain_id = parsed.chain_id or str(uuid.uuid4())
+            for st in parsed.steps:
+                if not st.tool:
+                    st.tool = st.tool_suggested
+            return parsed
+        except Exception as e:
+            print(f"\n❌ REPLAN ERROR: {e}\nRAW: {content!r}\n")
+            return ChainResponse(
+                target=target,
+                steps=[ChainStep(step_number=1, action="Replan Failed",
+                                 tool_suggested="Check Terminal Logs", reason=str(e))],
+            )
+
+    def replan_chain(self, target: str, previous_steps: list, failed_steps: list) -> "ChainResponse":
+        """Regenerate a chain that avoids the approaches that FAILED during execution.
+
+        previous_steps: list of dicts ({step_number, action, tool, status, reason}).
+        failed_steps: step_numbers that failed, so the LLM proposes alternatives.
+        """
+        prior_text = ""
+        for s in previous_steps:
+            mark = " <== FAILED" if s.get("step_number") in failed_steps else ""
+            prior_text += (f"- step {s.get('step_number')}: {s.get('action')} "
+                           f"(tool: {s.get('tool')}, status: {s.get('status')}){mark}\n")
+
+        prompt = f"""
+        You previously proposed this attack chain against {target}, but some steps FAILED
+        during execution:
+
+        {prior_text}
+
+        Generate a REVISED multi-step attack chain that achieves the same objective while
+        AVOIDING the failed approaches above. Propose alternative tools/techniques for the
+        failed steps; keep the steps that worked.
+
+        Respond with a JSON object exactly matching this structure:
+        {{
+            "target": "{target}",
+            "objective": "Revised objective",
+            "steps": [
+                {{"step_number": 1, "action": "...", "tool_suggested": "...", "tool": "...",
+                  "payload": "... or null", "expected_output": "...", "success_criteria": "...",
+                  "bypass_technique": "... or null", "dependency": "... or null", "reason": "..."}}
+            ]
+        }}
+        """
+        return self._run_prompt(target, prompt)

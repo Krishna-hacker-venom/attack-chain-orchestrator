@@ -859,3 +859,44 @@ async def generate_report(target: str, format: str = "markdown",
     if format == "json":
         return data
     return PlainTextResponse(render_markdown(data), media_type="text/markdown")
+
+
+# =========================================================================
+# Replan (regenerate a chain avoiding FAILED steps) + WAF bypass suggestions.
+# =========================================================================
+from app.services.bypass import suggest_waf_bypass
+
+
+@app.post("/chains/{chain_id}/replan")
+async def replan_chain_route(chain_id: str, db: AsyncSession = Depends(get_db)):
+    """Regenerate a chain that avoids the steps which FAILED during execution."""
+    chain = (await db.execute(
+        select(AttackChain).where(AttackChain.chain_id == chain_id)
+    )).scalar_one_or_none()
+    if not chain:
+        raise HTTPException(status_code=404, detail="Chain not found")
+
+    steps = (await db.execute(
+        select(AttackChainStep).where(AttackChainStep.chain_id == chain_id)
+        .order_by(AttackChainStep.step_number)
+    )).scalars().all()
+    prev = [{"step_number": s.step_number, "action": s.action, "tool": s.tool,
+             "status": s.status.value if s.status else None, "reason": s.reason} for s in steps]
+    failed = [s.step_number for s in steps if s.status == StepStatus.FAILED]
+
+    planner = _get_chain_planner()
+    new_chain = await asyncio.to_thread(planner.replan_chain, chain.target, prev, failed)
+    await save_chain_to_db(db, new_chain, chain.target, source="replan")
+    await db.commit()
+    return {
+        "original_chain_id": chain_id,
+        "failed_steps": failed,
+        "new_chain_id": new_chain.chain_id,
+        "chain": new_chain,
+    }
+
+
+@app.post("/bypass/suggest")
+async def bypass_suggest(category: Optional[str] = None, detail: Optional[str] = None):
+    """WAF/filter bypass techniques for a vulnerability class (sqli/xss/lfi/rce/...)."""
+    return suggest_waf_bypass(category, detail)

@@ -99,3 +99,58 @@ def classify(finding: dict) -> str:
         if re.search(pattern, name):
             return OWASP_2021[key]
     return UNCLASSIFIED
+
+
+# --- OWASP API Security Top 10 (2023) ----------------------------------------
+OWASP_API_2023 = {
+    "API1": "API1:2023 - Broken Object Level Authorization",
+    "API2": "API2:2023 - Broken Authentication",
+    "API3": "API3:2023 - Broken Object Property Level Authorization",
+    "API4": "API4:2023 - Unrestricted Resource Consumption",
+    "API5": "API5:2023 - Broken Function Level Authorization",
+    "API6": "API6:2023 - Unrestricted Access to Sensitive Business Flows",
+    "API7": "API7:2023 - Server Side Request Forgery",
+    "API8": "API8:2023 - Security Misconfiguration",
+    "API9": "API9:2023 - Improper Inventory Management",
+    "API10": "API10:2023 - Unsafe Consumption of APIs",
+}
+
+_API_TAG_MAP = [
+    ("API1", ["idor", "bola", "object level", "object-level"]),
+    ("API7", ["ssrf"]),
+    ("API2", ["auth-bypass", "jwt", "weak-credentials", "default-login", "broken auth", "session"]),
+    ("API5", ["function level", "function-level", "privilege", "admin", "forced browsing"]),
+    ("API3", ["mass assignment", "mass-assignment", "bopla", "excessive data", "property"]),
+    ("API4", ["rate", "resource consumption", "no rate limit", "dos", "flood"]),
+    ("API6", ["business flow", "business-flow", "workflow abuse"]),
+    ("API9", ["inventory", "outdated", "deprecated", "version", "shadow api", "undocumented"]),
+    ("API10", ["unsafe consumption", "third party", "third-party", "upstream"]),
+    ("API8", ["misconfig", "misconfiguration", "cors", "headers", "debug", "config"]),
+]
+_API_NAME_MAP = [
+    ("API1", r"idor|bola|object level authorization|access another"),
+    ("API7", r"server.side request forgery|ssrf"),
+    ("API2", r"broken auth|jwt|default credential|weak authentication|session fixation"),
+    ("API5", r"function level authorization|privilege escalation|admin endpoint"),
+    ("API3", r"mass assignment|excessive data exposure|property level"),
+    ("API4", r"rate limit|resource consumption|unrestricted"),
+    ("API8", r"misconfig|cors|security header|debug mode"),
+    ("API9", r"improper inventory|deprecated api|undocumented endpoint"),
+]
+
+
+def classify_api(finding: dict) -> str:
+    """Classify a finding against the OWASP API Security Top 10 (2023).
+    Returns an API category or UNCLASSIFIED. Complements classify() (Web Top 10)."""
+    tags = finding.get("tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",")]
+    haystack = [t.lower() for t in tags] + [str(finding.get("template_id", "")).lower()]
+    for key, needles in _API_TAG_MAP:
+        if any(n in h for n in needles for h in haystack):
+            return OWASP_API_2023[key]
+    name = str(finding.get("name") or finding.get("alert") or "").lower()
+    for key, pattern in _API_NAME_MAP:
+        if re.search(pattern, name):
+            return OWASP_API_2023[key]
+    return UNCLASSIFIED
