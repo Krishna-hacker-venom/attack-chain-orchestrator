@@ -28,14 +28,41 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 ## Core Endpoints
+
+### Scanning (all scope-guarded, rate-limited, audited)
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/health` | GET | Health check |
 | `/scan/zap/full?target=<url>` | POST | Trigger full ZAP scan (spider + active scan) |
 | `/scan/zap/{scan_id}` | GET | Poll scan status; returns findings + AI chain when done |
+| `/scan/nmap` | POST | Nmap port/service scan |
+| `/scan/nuclei?target=<url>` | POST | Nuclei templates (sandboxed Docker) |
+| `/scan/nikto?target=<url>` | POST | Nikto web scan (sandboxed `ghcr.io/sullo/nikto`, JSON) |
+| `/scan/sqlmap?target=<url>` | POST | SQLMap detection-only, `--level=1 --risk=1` (sandboxed) |
+
+### Findings
+| Endpoint | Method | Purpose |
+|---|---|---|
 | `/candidate-findings` | GET | List all findings in DB |
 | `/candidate-findings/{id}/validate` | PATCH | Mark a finding VALIDATED/REJECTED |
 | `/candidate-findings/manual` | POST | Log a manually-discovered finding |
+
+### Attack chains
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/chains/generate?target=<url>` | POST | Plan a chain from this target's stored findings (Groq) and persist it |
+| `/chains` | GET | List persisted chains (newest first) with step counts |
+| `/chains/{chain_id}` | GET | Full chain: metadata, ordered steps, raw YAML |
+| `/chains/{chain_id}/steps/{n}` | PATCH | Set a step's status; chain status rolls up automatically |
+| `/assets/chain?target=<url>` | POST | Build asset map then plan a chain from it |
+
+**Chain status roll-up:** a step is `PENDING → VALIDATED / REJECTED / FAILED`. When
+every step is `VALIDATED` the chain becomes `VALIDATED`; if any step is `FAILED`
+the chain becomes `FAILED`; otherwise it stays `HYPOTHESIS`.
+
+**Full pipeline (sandboxed tools):** `/scan/nuclei|nikto|sqlmap` → OWASP-mapped
+`candidate_findings` → `POST /chains/generate` → `attack_chains` + `chain_steps`
+→ inspect with `GET /chains/{id}` → validate steps with `PATCH`.
 
 ## Pipeline Flow
 1. `POST /scan/zap/full` triggers a background task

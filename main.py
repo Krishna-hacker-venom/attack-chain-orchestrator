@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy import select
+from sqlalchemy import select, func
 import uuid
 
 from app.core.database import engine, get_db
@@ -439,4 +439,184 @@ async def scan_sqlmap(target: str, db: AsyncSession = Depends(get_db)):
         "scan_id": scan_id,
         "findings_saved": len(saved),
         "findings": findings,
+    }
+
+
+# =========================================================================
+# Attack Chains: generate from stored findings, read back, and validate.
+# Closes the pipeline: scanners -> candidate_findings -> planned chain
+# (attack_chains + chain_steps) -> inspectable / validatable record.
+# =========================================================================
+
+# Lazy singleton so the app can still start if GROQ_API_KEY is absent;
+# the key is only required the first time a chain is actually generated.
+_chain_planner: Optional[ChainPlanner] = None
+
+
+def _get_chain_planner() -> ChainPlanner:
+    global _chain_planner
+    if _chain_planner is None:
+        _chain_planner = ChainPlanner()
+    return _chain_planner
+
+
+# Highest-risk findings first so the (token-limited) LLM prompt stays focused.
+_SEVERITY_RANK = {Severity.HIGH: 0, Severity.MEDIUM: 1, Severity.LOW: 2, Severity.INFO: 3}
+
+
+@app.post("/chains/generate")
+async def generate_chain_from_db(target: str, limit: int = 25,
+                                 db: AsyncSession = Depends(get_db)):
+    """Pull this target's stored candidate_findings and plan an attack chain from
+    them (via the Groq planner), persisting it to attack_chains + chain_steps."""
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="chain_generate",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="chain_generate",
+                    result="ALLOWED"))
+    await db.commit()
+
+    # Match the exact target and any deeper URL under it (e.g. .../search?q=).
+    result = await db.execute(
+        select(CandidateFinding).where(CandidateFinding.target.like(f"{target}%"))
+    )
+    findings = result.scalars().all()
+    if not findings:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No candidate_findings stored for target starting with {target!r}. "
+                   f"Run a scan (/scan/nuclei, /scan/nikto, /scan/sqlmap, ...) first.",
+        )
+
+    findings.sort(key=lambda f: _SEVERITY_RANK.get(f.risk, 9))
+    web_input = [
+        {
+            "risk": f.risk.value if f.risk else "Informational",
+            "alert_name": f.alert_name,
+            "param": f.param,
+            "url": f.url,
+        }
+        for f in findings[:limit]
+    ]
+
+    planner = _get_chain_planner()
+    chain = await asyncio.to_thread(
+        planner.generate_chain_from_web_findings, target, web_input
+    )
+    await save_chain_to_db(db, chain, target, source="db_findings")
+    await db.commit()
+
+    return {
+        "target": target,
+        "findings_available": len(findings),
+        "findings_used": len(web_input),
+        "chain_id": chain.chain_id,
+        "chain": chain,
+    }
+
+
+@app.get("/chains")
+async def list_chains(db: AsyncSession = Depends(get_db)):
+    """List persisted attack chains (newest first), each with its step count."""
+    result = await db.execute(select(AttackChain).order_by(AttackChain.id.desc()))
+    chains = result.scalars().all()
+    out = []
+    for c in chains:
+        count_res = await db.execute(
+            select(func.count(AttackChainStep.id)).where(
+                AttackChainStep.chain_id == c.chain_id
+            )
+        )
+        out.append({
+            "chain_id": c.chain_id,
+            "target": c.target,
+            "objective": c.objective,
+            "source": c.source,
+            "status": c.status.value,
+            "steps": count_res.scalar() or 0,
+            "created_at": c.created_at,
+        })
+    return out
+
+
+@app.get("/chains/{chain_id}")
+async def get_chain(chain_id: str, db: AsyncSession = Depends(get_db)):
+    """Full attack chain: metadata, ordered steps, and the stored YAML."""
+    result = await db.execute(select(AttackChain).where(AttackChain.chain_id == chain_id))
+    chain = result.scalar_one_or_none()
+    if not chain:
+        raise HTTPException(status_code=404, detail="Chain not found")
+
+    steps_res = await db.execute(
+        select(AttackChainStep)
+        .where(AttackChainStep.chain_id == chain_id)
+        .order_by(AttackChainStep.step_number)
+    )
+    steps = steps_res.scalars().all()
+    return {
+        "chain_id": chain.chain_id,
+        "target": chain.target,
+        "objective": chain.objective,
+        "source": chain.source,
+        "status": chain.status.value,
+        "created_at": chain.created_at,
+        "steps": steps,
+        "raw_yaml": chain.raw_yaml,
+    }
+
+
+class StepStatusUpdate(BaseModel):
+    status: str  # PENDING | VALIDATED | REJECTED | FAILED
+
+
+@app.patch("/chains/{chain_id}/steps/{step_number}")
+async def update_chain_step(chain_id: str, step_number: int,
+                            update: StepStatusUpdate,
+                            db: AsyncSession = Depends(get_db)):
+    """Set a step's status, then roll the chain's status up: all steps VALIDATED
+    -> chain VALIDATED; any step FAILED -> chain FAILED; otherwise HYPOTHESIS."""
+    try:
+        new_status = StepStatus(update.status)
+    except ValueError:
+        allowed = ", ".join(s.value for s in StepStatus)
+        raise HTTPException(status_code=400, detail=f"status must be one of: {allowed}")
+
+    step_res = await db.execute(
+        select(AttackChainStep).where(
+            AttackChainStep.chain_id == chain_id,
+            AttackChainStep.step_number == step_number,
+        )
+    )
+    step = step_res.scalar_one_or_none()
+    if not step:
+        raise HTTPException(status_code=404, detail="Chain step not found")
+    step.status = new_status
+
+    chain_res = await db.execute(select(AttackChain).where(AttackChain.chain_id == chain_id))
+    chain = chain_res.scalar_one_or_none()
+
+    all_res = await db.execute(
+        select(AttackChainStep).where(AttackChainStep.chain_id == chain_id)
+    )
+    all_steps = all_res.scalars().all()
+    statuses = {s.status for s in all_steps}
+    if chain:
+        if StepStatus.FAILED in statuses:
+            chain.status = ChainStatus.FAILED
+        elif statuses == {StepStatus.VALIDATED}:
+            chain.status = ChainStatus.VALIDATED
+        else:
+            chain.status = ChainStatus.HYPOTHESIS
+
+    await db.commit()
+    await db.refresh(step)
+    return {
+        "chain_id": chain_id,
+        "step_number": step_number,
+        "step_status": step.status.value,
+        "chain_status": chain.status.value if chain else None,
     }
