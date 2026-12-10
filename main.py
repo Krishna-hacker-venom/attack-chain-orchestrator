@@ -10,6 +10,7 @@ from app.core.config import settings
 from app.core.database import engine, get_db
 from app.models.finding import Base, Finding, CandidateFinding, FindingStatus, Severity
 from app.models.chain import AttackChain, AttackChainStep, ChainStatus, StepStatus
+from app.models.artifacts import Evidence, PocScript
 from app.core.owasp import classify
 from app.core.scope_guard import ScopeGuard
 from app.core.scope_guard import RateLimiter, ScanWindowGuard, generate_signed_snapshot
@@ -670,6 +671,14 @@ async def execute_chain(chain_id: str, db: AsyncSession = Depends(get_db)):
         db.add(AuditLog(event_type="CHAIN_EXEC", target=r.effective_target,
                         tool_name=(r.tool or "unknown"),
                         result=r.verdict, reason=r.reason[:500]))
+        # Capture evidence with a SHA-256 integrity hash (spec: evidence table).
+        from app.services.poc_generator import sha256_hex, make_evidence_id
+        ev_content = f"[{r.verdict}] {r.reason}" + (f" | {r.evidence}" if r.evidence else "")
+        db.add(Evidence(
+            evidence_id=make_evidence_id(), target=r.effective_target,
+            chain_id=chain_id, step_number=r.step_number, finding_id=None,
+            source_tool=r.tool, sha256=sha256_hex(ev_content), content=ev_content,
+        ))
         report.append({
             "step_number": r.step_number,
             "tool": r.tool,
@@ -900,3 +909,60 @@ async def replan_chain_route(chain_id: str, db: AsyncSession = Depends(get_db)):
 async def bypass_suggest(category: Optional[str] = None, detail: Optional[str] = None):
     """WAF/filter bypass techniques for a vulnerability class (sqli/xss/lfi/rce/...)."""
     return suggest_waf_bypass(category, detail)
+
+
+# =========================================================================
+# PoC Generator (spec Module 7) + evidence retrieval.
+# =========================================================================
+from app.services.poc_generator import build_chain_poc, make_poc_id
+
+
+@app.post("/chains/{chain_id}/poc")
+async def generate_poc(chain_id: str, db: AsyncSession = Depends(get_db)):
+    """Generate a reproducible PoC writeup from a chain's steps and store it."""
+    chain = (await db.execute(
+        select(AttackChain).where(AttackChain.chain_id == chain_id)
+    )).scalar_one_or_none()
+    if not chain:
+        raise HTTPException(status_code=404, detail="Chain not found")
+    steps = (await db.execute(
+        select(AttackChainStep).where(AttackChainStep.chain_id == chain_id)
+        .order_by(AttackChainStep.step_number)
+    )).scalars().all()
+
+    poc = build_chain_poc(chain, steps)
+    poc_id = make_poc_id()
+    db.add(PocScript(poc_id=poc_id, target=chain.target, chain_id=chain_id,
+                     title=poc["title"], language=poc["language"], content=poc["content"]))
+    await db.commit()
+    return {"poc_id": poc_id, "chain_id": chain_id, **poc}
+
+
+@app.get("/poc/{poc_id}")
+async def get_poc(poc_id: str, format: str = "markdown", db: AsyncSession = Depends(get_db)):
+    poc = (await db.execute(
+        select(PocScript).where(PocScript.poc_id == poc_id)
+    )).scalar_one_or_none()
+    if not poc:
+        raise HTTPException(status_code=404, detail="PoC not found")
+    if format == "json":
+        return {"poc_id": poc.poc_id, "target": poc.target, "chain_id": poc.chain_id,
+                "title": poc.title, "language": poc.language, "content": poc.content}
+    return PlainTextResponse(poc.content, media_type="text/markdown")
+
+
+@app.get("/evidence")
+async def list_evidence(chain_id: Optional[str] = None, target: Optional[str] = None,
+                        db: AsyncSession = Depends(get_db)):
+    """List captured evidence (with SHA-256 hashes), filtered by chain or target."""
+    q = select(Evidence)
+    if chain_id:
+        q = q.where(Evidence.chain_id == chain_id)
+    if target:
+        q = q.where(Evidence.target.like(f"{target}%"))
+    rows = (await db.execute(q.order_by(Evidence.id.desc()))).scalars().all()
+    return [{
+        "evidence_id": e.evidence_id, "chain_id": e.chain_id, "step_number": e.step_number,
+        "source_tool": e.source_tool, "sha256": e.sha256, "content": e.content,
+        "created_at": e.created_at,
+    } for e in rows]
