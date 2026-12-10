@@ -27,6 +27,17 @@ source .venv/bin/activate
 uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
+## LLM Configuration (bring your own API)
+The chain planner uses any OpenAI-compatible API. Set these in `.env` (no code change needed):
+```bash
+LLM_API_KEY=sk-...                         # your key
+LLM_BASE_URL=https://api.groq.com/openai/v1  # or OpenAI / OpenRouter / local, etc.
+LLM_MODEL=openai/gpt-oss-20b                 # any model your endpoint serves
+```
+If `LLM_*` are unset, it falls back to `GROQ_API_KEY` and Groq defaults. Groq-only
+request params (`reasoning_effort`, `reasoning_format`) are sent *only* when the
+base URL is Groq's, so other providers work unchanged.
+
 ## Core Endpoints
 
 ### Scanning (all scope-guarded, rate-limited, audited)

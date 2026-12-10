@@ -6,6 +6,11 @@ from pydantic import BaseModel, ValidationError
 from typing import List, Optional
 from dotenv import load_dotenv
 
+try:
+    from app.core.config import settings as _settings
+except Exception:  # config import issues shouldn't hard-crash the planner module
+    _settings = None
+
 load_dotenv()
 
 
@@ -36,17 +41,37 @@ class ChainResponse(BaseModel):
 
 class ChainPlanner:
     def __init__(self):
-        # Groq ke liye OpenAI client use kar rahe hain
-        api_key = os.getenv("GROQ_API_KEY")
-        if not api_key:
-            raise ValueError("GROQ_API_KEY .env file mein nahi mili!")
-
-        self.client = OpenAI(
-            base_url="https://api.groq.com/openai/v1",
-            api_key=api_key
+        # Provider config: LLM_* settings, warna GROQ_API_KEY / Groq defaults fallback.
+        base_url = (getattr(_settings, "llm_base_url", None) if _settings else None) \
+            or os.getenv("LLM_BASE_URL") or "https://api.groq.com/openai/v1"
+        model = (getattr(_settings, "llm_model", None) if _settings else None) \
+            or os.getenv("LLM_MODEL") or "openai/gpt-oss-20b"
+        api_key = (
+            (getattr(_settings, "llm_api_key", "") if _settings else "")
+            or os.getenv("LLM_API_KEY")
+            or (getattr(_settings, "groq_api_key", "") if _settings else "")
+            or os.getenv("GROQ_API_KEY")
         )
-        # Groq par available fast aur capable free model
-        self.model_name = "openai/gpt-oss-20b"
+        if not api_key:
+            raise ValueError(
+                "LLM API key nahi mili. .env mein LLM_API_KEY (ya GROQ_API_KEY) set karo."
+            )
+
+        self.client = OpenAI(base_url=base_url, api_key=api_key)
+        self.model_name = model
+        self.base_url = base_url
+        # reasoning_effort / reasoning_format sirf Groq ke OpenAI-compat endpoint par
+        # valid hain; baaki providers (OpenAI, OpenRouter, local) inhe reject karte hain.
+        self._is_groq = "groq.com" in base_url
+
+    def _provider_extra_kwargs(self) -> dict:
+        """Groq-specific request kwargs, sirf Groq endpoint par; warna khaali."""
+        if not self._is_groq:
+            return {}
+        return {
+            "reasoning_effort": "low",
+            "extra_body": {"reasoning_format": "parsed"},
+        }
 
     def generate_chain(self, target: str, scan_findings: List[dict]) -> ChainResponse:
         findings_text = ""
@@ -98,13 +123,7 @@ class ChainPlanner:
                 response_format={"type": "json_object"},
                 temperature=0.3,
                 max_completion_tokens=4096,   # prevent truncated/incomplete JSON
-                reasoning_effort="low",       # keep reasoning light, saves tokens
-                extra_body={
-                    # Groq-specific param, NOT part of OpenAI's official SDK schema.
-                    # Must go through extra_body or the SDK rejects the kwarg
-                    # before the request is even sent.
-                    "reasoning_format": "parsed"
-                },
+                **self._provider_extra_kwargs(),
             )
 
             content = response.choices[0].message.content
@@ -204,8 +223,7 @@ class ChainPlanner:
                 response_format={"type": "json_object"},
                 temperature=0.3,
                 max_completion_tokens=4096,
-                reasoning_effort="low",
-                extra_body={"reasoning_format": "parsed"},
+                **self._provider_extra_kwargs(),
             )
 
             content = response.choices[0].message.content
