@@ -569,6 +569,91 @@ async def get_chain(chain_id: str, db: AsyncSession = Depends(get_db)):
     }
 
 
+from app.services.chain_executor import ChainExecutor, VALIDATED as EXEC_VALIDATED, FAILED as EXEC_FAILED
+
+_VERDICT_TO_STEPSTATUS = {EXEC_VALIDATED: StepStatus.VALIDATED, EXEC_FAILED: StepStatus.FAILED}
+
+
+@app.post("/chains/{chain_id}/execute")
+async def execute_chain(chain_id: str, db: AsyncSession = Depends(get_db)):
+    """Run a persisted chain's steps against their (scope-checked) targets via the
+    sandboxed adapters, verify each against a per-tool success heuristic, and
+    advance step + chain status. SKIPPED steps are left PENDING. Every step is
+    re-scope-checked on its effective target before it runs."""
+    result = await db.execute(select(AttackChain).where(AttackChain.chain_id == chain_id))
+    chain = result.scalar_one_or_none()
+    if not chain:
+        raise HTTPException(status_code=404, detail="Chain not found")
+
+    # The chain's own target must be in scope before we execute anything.
+    try:
+        scope_guard.validate_or_raise(chain.target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=chain.target, tool_name="chain_execute",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Chain target out of scope: {e}")
+
+    steps_res = await db.execute(
+        select(AttackChainStep)
+        .where(AttackChainStep.chain_id == chain_id)
+        .order_by(AttackChainStep.step_number)
+    )
+    step_rows = steps_res.scalars().all()
+    step_dicts = [{
+        "step_number": s.step_number,
+        "tool": s.tool,
+        "tool_suggested": s.tool,
+        "payload": s.payload,
+        "action": s.action,
+        "expected_output": s.expected_output,
+        "dependency": s.dependency,
+    } for s in step_rows]
+
+    executor = ChainExecutor(scope_guard)
+    results = await asyncio.to_thread(executor.execute_chain, chain.target, step_dicts)
+
+    by_number = {s.step_number: s for s in step_rows}
+    report = []
+    for r in results:
+        row = by_number.get(r.step_number)
+        new_status = _VERDICT_TO_STEPSTATUS.get(r.verdict)
+        if row is not None and new_status is not None:
+            row.status = new_status
+        db.add(AuditLog(event_type="CHAIN_EXEC", target=r.effective_target,
+                        tool_name=(r.tool or "unknown"),
+                        result=r.verdict, reason=r.reason[:500]))
+        report.append({
+            "step_number": r.step_number,
+            "tool": r.tool,
+            "effective_target": r.effective_target,
+            "verdict": r.verdict,
+            "reason": r.reason,
+            "evidence": r.evidence,
+        })
+
+    # Roll chain status up from the persisted step statuses.
+    statuses = {s.status for s in step_rows}
+    if StepStatus.FAILED in statuses:
+        chain.status = ChainStatus.FAILED
+    elif statuses == {StepStatus.VALIDATED}:
+        chain.status = ChainStatus.VALIDATED
+    else:
+        chain.status = ChainStatus.HYPOTHESIS
+
+    await db.commit()
+    return {
+        "chain_id": chain_id,
+        "target": chain.target,
+        "chain_status": chain.status.value,
+        "steps_total": len(report),
+        "validated": sum(1 for r in report if r["verdict"] == EXEC_VALIDATED),
+        "failed": sum(1 for r in report if r["verdict"] == EXEC_FAILED),
+        "skipped": sum(1 for r in report if r["verdict"] not in (EXEC_VALIDATED, EXEC_FAILED)),
+        "results": report,
+    }
+
+
 class StepStatusUpdate(BaseModel):
     status: str  # PENDING | VALIDATED | REJECTED | FAILED
 
