@@ -81,6 +81,11 @@ program's scope and rules at all times.
 | `/chains/{chain_id}/steps/{n}` | PATCH | Set a step's status; chain status rolls up automatically |
 | `/assets/chain?target=<url>` | POST | Build asset map then plan a chain from it |
 
+### Authorization testing
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/authz/idor-test` | POST | Replay one request as owner vs attacker identity; flags IDOR/BOLA (access-control bug scanners miss). Confirmed hits auto-log as findings. |
+
 **Chain status roll-up:** a step is `PENDING → VALIDATED / REJECTED / FAILED`. When
 every step is `VALIDATED` the chain becomes `VALIDATED`; if any step is `FAILED`
 the chain becomes `FAILED`; otherwise it stays `HYPOTHESIS`.

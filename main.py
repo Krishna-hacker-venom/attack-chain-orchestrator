@@ -709,3 +709,73 @@ async def update_chain_step(chain_id: str, step_number: int,
         "step_status": step.status.value,
         "chain_status": chain.status.value if chain else None,
     }
+
+
+# =========================================================================
+# Authorization / IDOR testing: replay one request as owner vs attacker and
+# judge whether the attacker improperly accessed the owner's resource. This is
+# the access-control capability (BOLA/IDOR) that automated scanners can't cover.
+# =========================================================================
+from app.services.authz_tester import AuthzTester, VULNERABLE as AUTHZ_VULNERABLE
+
+
+class IdorTestInput(BaseModel):
+    method: str = "GET"
+    url: str
+    owner_token: Optional[str] = None      # baseline: an identity that SHOULD have access
+    attacker_token: Optional[str] = None   # the identity that should NOT
+    auth_header: str = "Authorization"
+    token_prefix: str = "Bearer "
+    flag_regex: Optional[str] = None       # e.g. "INTIGRITI\\{[^}]+\\}"
+    verify_tls: bool = True
+
+
+@app.post("/authz/idor-test")
+async def authz_idor_test(body: IdorTestInput, db: AsyncSession = Depends(get_db)):
+    """Scope-checked IDOR/BOLA test. You provide a request and two identities;
+    the engine replays and diffs. Confirmed access can be logged as a finding."""
+    try:
+        scope_guard.validate_or_raise(body.url)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=body.url, tool_name="authz_idor",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+
+    tester = AuthzTester(scope_guard)
+    try:
+        result = await asyncio.to_thread(
+            tester.test, body.method, body.url,
+            body.owner_token, body.attacker_token,
+            body.auth_header, body.token_prefix, body.flag_regex, body.verify_tls,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"authz test failed: {e}")
+
+    db.add(AuditLog(event_type="AUTHZ_IDOR", target=body.url, tool_name="authz_idor",
+                    result=result.verdict, reason=result.detail[:500]))
+
+    # Auto-log a confirmed IDOR as a candidate finding for reporting.
+    if result.verdict == AUTHZ_VULNERABLE:
+        db.add(CandidateFinding(
+            scan_id=str(uuid.uuid4()), target=body.url, source_tool="authz_idor",
+            alert_name="IDOR / Broken Object Level Authorization",
+            url=body.url, param=None, risk=Severity.HIGH, confidence=None,
+            owasp_category=classify({"tags": ["idor"], "name": "Broken Access Control"}),
+            affected_urls_count=1,
+            raw_evidence=f"{result.detail}"
+                         + (f" | flag={result.flag}" if result.flag else ""),
+            status=FindingStatus.HYPOTHESIS,
+        ))
+    await db.commit()
+
+    return {
+        "method": result.method,
+        "url": result.url,
+        "owner_status": result.owner_status,
+        "attacker_status": result.attacker_status,
+        "verdict": result.verdict,
+        "detail": result.detail,
+        "flag": result.flag,
+        "attacker_body_excerpt": result.attacker_body_excerpt,
+    }
