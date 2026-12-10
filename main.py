@@ -966,3 +966,43 @@ async def list_evidence(chain_id: Optional[str] = None, target: Optional[str] = 
         "source_tool": e.source_tool, "sha256": e.sha256, "content": e.content,
         "created_at": e.created_at,
     } for e in rows]
+
+
+# =========================================================================
+# Attack graph (NetworkX) — Cytoscape-ready graph of a chain's steps.
+# =========================================================================
+from app.services.attack_graph import build_attack_graph, graph_summary
+
+
+@app.get("/chains/{chain_id}/graph")
+async def chain_graph(chain_id: str, db: AsyncSession = Depends(get_db)):
+    """Directed attack graph of a chain's steps (dependency edges), Cytoscape-ready."""
+    chain = (await db.execute(
+        select(AttackChain).where(AttackChain.chain_id == chain_id)
+    )).scalar_one_or_none()
+    if not chain:
+        raise HTTPException(status_code=404, detail="Chain not found")
+    steps = (await db.execute(
+        select(AttackChainStep).where(AttackChainStep.chain_id == chain_id)
+        .order_by(AttackChainStep.step_number)
+    )).scalars().all()
+    g = build_attack_graph(steps)
+    return {"chain_id": chain_id, "target": chain.target, **graph_summary(g)}
+
+
+# =========================================================================
+# RAG payload repository (ChromaDB) — retrieve relevant attack payloads.
+# =========================================================================
+from app.services.rag_payloads import get_rag
+
+
+@app.post("/rag/payloads/query")
+async def rag_query(q: str, category: Optional[str] = None, n: int = 5):
+    """Retrieve attack payloads relevant to a query (optionally filtered by class)."""
+    return {"query": q, "category": category, "results": get_rag().query(q, category, n)}
+
+
+@app.post("/rag/payloads")
+async def rag_add(text: str, category: str):
+    """Add a payload to the repository."""
+    return {"id": get_rag().add_payload(text, category), "category": category}
