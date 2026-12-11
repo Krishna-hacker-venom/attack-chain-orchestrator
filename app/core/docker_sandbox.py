@@ -37,8 +37,21 @@ class DockerSandbox:
                 timeout=self.timeout, check=False,
             )
             return {"ok": result.returncode == 0, "stdout": result.stdout,
-                    "stderr": result.stderr, "returncode": result.returncode}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "stdout": "", "stderr": "sandbox timeout", "returncode": -1}
+                    "stderr": result.stderr, "returncode": result.returncode,
+                    "timed_out": False}
+        except subprocess.TimeoutExpired as e:
+            # A hard timeout must NOT discard what the tool already streamed. Scanners
+            # like nuclei emit findings to stdout incrementally; returning the partial
+            # output (captured on the exception) turns a timeout into partial results
+            # instead of nothing — so a rate-limited scan that can't finish the full
+            # template set still yields the findings it got to.
+            def _txt(v):
+                if v is None:
+                    return ""
+                return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else v
+            return {"ok": False, "stdout": _txt(e.stdout),
+                    "stderr": _txt(e.stderr) or "sandbox timeout",
+                    "returncode": -1, "timed_out": True}
         except FileNotFoundError:
-            return {"ok": False, "stdout": "", "stderr": "docker not available", "returncode": -1}
+            return {"ok": False, "stdout": "", "stderr": "docker not available",
+                    "returncode": -1, "timed_out": False}

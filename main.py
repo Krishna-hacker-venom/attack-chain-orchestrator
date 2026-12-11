@@ -486,6 +486,7 @@ schemathesis = SchemathesisAdapter(scope_guard)
 
 @app.post("/scan/nuclei")
 async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
+                     tags: str = "", exclude_tags: str = "", timeout: int = 0,
                      db: AsyncSession = Depends(get_db)):
     try:
         scope_guard.validate_or_raise(target)
@@ -502,7 +503,7 @@ async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
     db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="nuclei", result="ALLOWED"))
     await db.commit()
 
-    findings = await asyncio.to_thread(nuclei.execute, target, severity)
+    findings = await asyncio.to_thread(nuclei.execute, target, severity, tags, exclude_tags, timeout)
 
     _NUCLEI_SEVERITY_MAP = {
         "info": Severity.INFO,
