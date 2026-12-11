@@ -6,3 +6,7 @@ __pycache__/
 server.log
 zap.log
 nohup.out
+# Generated engagement outputs (contain target-specific scan data)
+report.md
+report.sarif
+*.sarif

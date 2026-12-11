@@ -45,19 +45,63 @@ If `LLM_*` are unset, it falls back to `GROQ_API_KEY` and Groq defaults. Groq-on
 request params (`reasoning_effort`, `reasoning_format`) are sent *only* when the
 base URL is Groq's, so other providers work unchanged.
 
+**Data egress control.** Scan findings are sent to the configured LLM to plan the
+chain — hosted providers (Groq, OpenAI, …) are third-party, so that data leaves the
+machine. To keep findings local, set `ALLOW_EXTERNAL_LLM=false` and point
+`LLM_BASE_URL` at a self-hosted model (e.g. `http://127.0.0.1:11434/v1` for Ollama);
+the planner then refuses to start against any non-local endpoint. `GET /health`
+reports the active posture under `engagement.external_llm`.
+
 ## Engagement Profile (authorized programs only)
 `ScopeGuard` confines every tool to an explicit allow-list. For an authorized
 engagement (e.g. a bug-bounty program you are enrolled in), set in `.env`:
 ```bash
-ENGAGEMENT_SCOPE=app.example.com        # in-scope host(s)/CIDR(s), comma-separated
-ENGAGEMENT_RPS=5                        # request-rate cap the program requires
-ENGAGEMENT_HEADER=X-Program: your-user  # identification header required by the program
+ENGAGEMENT_SCOPE=app.example.com         # in-scope host(s)/CIDR(s), comma-separated
+ENGAGEMENT_RPS=5                         # request-rate cap the program requires
+ENGAGEMENT_HEADER=X-Program: your-user   # identification header required by the program
+ENGAGEMENT_AUTH=Cookie: session=...      # authenticated-session header (optional)
 ```
-These propagate to the scanners automatically: `nuclei`/`httpx` get `-rate-limit`
-+ `-H`, `sqlmap` gets `--headers` + an equivalent `--delay`. Wildcard subdomains
+These propagate to the scanners automatically: `nuclei`/`httpx`/`katana` get
+`-rate-limit` + `-H`, `sqlmap` gets `--headers` + an equivalent `--delay`,
+`xsstrike`/`schemathesis` get their header flags, and the python-httpx probes
+(whatweb builtin, WAF, IDOR tester) attach the same headers. Wildcard subdomains
 are **not** implied — list each in-scope host explicitly. `GET /health` echoes the
 active profile. **You** run scans against your authorized scope; respect the
 program's scope and rules at all times.
+
+**Authenticated scanning.** Set `ENGAGEMENT_AUTH` to a `Cookie:`/`Authorization:`
+header and every outbound scan request carries it, so the tools test as the
+logged-in user. It is a secret — keep it in `.env`; `/health` reports only whether
+one is set (`engagement.authenticated`), never the value.
+
+**Scope-escape via redirects is blocked.** Scope is validated on the first URL, but
+a target can 30x to an out-of-scope host. The python-httpx probes follow redirects
+only while each hop stays in scope (`scope_redirect_hook`); an off-scope hop raises
+`ScopeEscapeError` *before* the request is sent — so auth headers never leak to a
+host you are not authorized to touch. Covered by `test_scope_redirect.py`.
+
+## Quick start — run against an authorized target
+
+```bash
+cd ~/attack-chain-orchestrator
+cp .env.example .env            # first time only
+nano .env                       # set ENGAGEMENT_SCOPE / RPS / HEADER, rotate GROQ_API_KEY
+./run.sh                        # starts API on 127.0.0.1:8000 (not exposed), shows profile
+./engage.sh https://your-authorized-target   # passive recon + WAF detect + surface + plan + report
+```
+
+`run.sh` is idempotent (safe to re-run). `engage.sh` prints the active-scan commands
+at the end for you to run deliberately.
+
+### Safety controls (in `.env`)
+- **`SAFE_MODE=true`** (default): active/intrusive scanners (ZAP active, nuclei, nikto,
+  sqlmap, xsstrike, masscan, nmap, NSE, IDOR, chain-execute, WAF boundary/adaptive
+  probes) are blocked with **403**; passive recon + detection + planning + reporting
+  stay available. Set `SAFE_MODE=false` only when your program permits automated
+  active scanning. `GET /health` shows the current value.
+- **`API_TOKEN`**: if set, every call needs header `X-API-Token: <value>` (health,
+  dashboard and docs are exempt). Leave empty for local-only use behind `127.0.0.1`.
+- The API binds to **`127.0.0.1`** via `run.sh` — it is not reachable from the network.
 
 ## Core Endpoints
 
@@ -70,17 +114,28 @@ program's scope and rules at all times.
 | `/scan/nmap` | POST | Nmap port/service scan |
 | `/scan/nuclei?target=<url>` | POST | Nuclei templates (sandboxed Docker) |
 | `/scan/nikto?target=<url>` | POST | Nikto web scan (sandboxed `ghcr.io/sullo/nikto`, JSON) |
-| `/scan/sqlmap?target=<url>` | POST | SQLMap detection-only, `--level=1 --risk=1` (sandboxed) |
+| `/scan/sqlmap?target=<url>&tamper=<csv>` | POST | SQLMap detection-only, `--level=1 --risk=1` (sandboxed). Optional `tamper` enables **WAF-bypass mode** — whitelisted evasion scripts (e.g. `space2comment,randomcase,charencode`) + `--random-agent`; evasion only, exploitation stays off |
+| `/scan/xsstrike?target=<url>&post_data=<body>` | POST | **XSStrike** — intelligent XSS scanner with **WAF-evading payload generation**. Detection use: stops at the first confirmed (efficiency-100) vector, reports it, persists confirmed hits as A03 findings. Needs `~/XSStrike` cloned (set `XSSTRIKE_PATH` to override) |
 | `/scan/testssl?target=<host>` | POST | testssl.sh TLS/SSL scan (sandboxed); findings map to OWASP A02 |
+| `/scan/katana?target=<url>&depth=2` | POST | Katana crawler (sandboxed); discovers endpoints for recon |
+| `/scan/whatweb?target=<url>` | POST | WhatWeb tech fingerprint (recon). Uses the `whatweb` CLI, or a built-in HTTP fingerprinter if whatweb is unavailable (`engine` field says which) |
+| `/scan/masscan?target=<host>&ports=1-1000&rate=1000` | POST | Masscan fast port sweep (recon). Needs `CAP_NET_RAW`; returns a clear error if it can't open raw sockets |
+| `/scan/schemathesis?schema_url=<url>&base_url=<url>` | POST | Schemathesis OpenAPI property testing; cleanly skips when the target serves only Swagger UI (no machine-readable schema). Findings map to OWASP API Top 10 2023 |
+| `/scan/nmap/nse?target=<host>&scripts=safe&ports=80,443,3000` | POST | Nmap NSE — **whitelisted** safe/read-only scripts only (e.g. `http-security-headers`, `http-waf-detect`); intrusive/DoS/brute categories are rejected |
 
 ### Findings
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/candidate-findings` | GET | List all findings in DB |
-| `/candidate-findings/{id}/validate` | PATCH | Mark a finding VALIDATED/REJECTED |
+| `/candidate-findings` | GET | List all candidate (HYPOTHESIS) findings in DB |
+| `/candidate-findings/{id}/validate` | PATCH | Mark a finding VALIDATED/REJECTED; a VALIDATED finding is promoted into `validated_findings` (idempotent; REJECTED retracts it) |
 | `/candidate-findings/manual` | POST | Log a manually-discovered finding |
+| `/validated-findings?target=<url>` | GET | The analyst-confirmed subset of findings (spec `validated_findings` table) |
 
-| `/scan/katana?target=<url>&depth=2` | POST | Katana crawler (sandboxed); discovers endpoints for recon |
+### Attack surface (spec `attack_surfaces` table)
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/attack-surfaces?target=<url>&ports=<csv>` | POST | Build the target's asset/surface map and persist a snapshot |
+| `/attack-surfaces?target=<url>` | GET | List persisted surface snapshots (newest first) |
 
 ### Attack chains
 | Endpoint | Method | Purpose |
@@ -92,7 +147,9 @@ program's scope and rules at all times.
 | `/chains/{chain_id}/execute` | POST | Auto-execute every step with a matching adapter (scope re-checked per step), capture evidence, verify against `success_criteria` |
 | `/chains/{chain_id}/replan` | POST | Re-plan remaining steps after a failure, given which steps failed |
 | `/chains/{chain_id}/graph` | GET | NetworkX dependency graph of the chain's steps, Cytoscape-ready (nodes/edges/topological order) |
-| `/chains/{chain_id}/poc` | POST | Generate a Markdown PoC write-up from the chain's steps, stored in `poc_scripts` |
+| `/chains/{chain_id}/poc` | POST | Generate a Markdown PoC write-up from the chain's steps, stored in `poc_scripts`; response includes a structural `validation` verdict |
+| `/chains/{chain_id}/poc/validate` | POST | Structurally validate the latest stored PoC (reproducibility checks — `validate_poc`), not an execution |
+| `/chains/{chain_id}/hypothesis` | GET | The chain as the spec's **hallucination-control envelope** (§5.4): `ai_hypothesis` / `confidence` / `evidence_ids[]` / `validation_required` / `suggested_chain` |
 | `/assets/chain?target=<url>` | POST | Build asset map then plan a chain from it |
 
 ### Authorization testing
@@ -105,7 +162,14 @@ program's scope and rules at all times.
 |---|---|---|
 | `/evidence?chain_id=<id>` or `?target=<url>` | GET | List captured evidence (SHA-256 hashed) for a chain/target |
 | `/poc/{poc_id}` | GET | Retrieve a generated PoC (`&format=json` for structured) |
-| `/bypass/suggest?category=<sqli\|xss\|...>&detail=<text>` | POST | WAF/filter bypass technique suggestions |
+| `/bypass/suggest?category=<sqli\|xss\|...>&detail=<text>` | POST | WAF/filter bypass technique suggestions (`suggest_bypass_technique`) |
+
+### Firewall / WAF Bypass Intelligence (spec Module 6)
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/firewall/detect?target=<url>` | POST | `detect_protection` — passive signals + one benign canary decide whether a WAF/CDN fronts the target and name it if its fingerprint is known (the custom firewall parser) |
+| `/firewall/test-boundary?target=<url>&param=<name>` | POST | `test_protection_boundary` — send benign detection probes and report which are blocked vs. pass through (observational; no exploitation) |
+| `/firewall/adaptive-boundary?target=<url>&param=<name>&categories=<csv>` | POST | **Semi-automated WAF-bypass test**: for each blocked probe, try evasion encodings (inline-comment, mixed-case, URL/double-URL-encode, `${IFS}`, tag mutation, …) and report which slip past the WAF filter. Non-destructive — `bypassed` means "not blocked by the WAF", **not** a confirmed vuln |
 
 ### RAG payload repository
 | Endpoint | Method | Purpose |
@@ -116,7 +180,7 @@ program's scope and rules at all times.
 ### Multi-agent orchestration
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/orchestrate?target=<url>` | POST | Run the full agent roster (Recon → VulnAnalysis → ChainPlanner → Bypass → Report) against stored data for a target and persist any new chain |
+| `/orchestrate?target=<url>` | POST | Run the full 6-agent roster (Recon → VulnAnalysis → ChainPlanner → Bypass → **PoC** → Report) against stored data for a target; persists any new chain and its PoC |
 
 ### Engagement / project management (spec Module 1)
 | Endpoint | Method | Purpose |
@@ -139,6 +203,35 @@ the chain becomes `FAILED`; otherwise it stays `HYPOTHESIS`.
 `candidate_findings` → `POST /chains/generate` → `attack_chains` + `chain_steps`
 → inspect with `GET /chains/{id}` → validate steps with `PATCH`.
 
+## Spec coverage (vs. the original "AI Attack Chain Orchestrator — Full Documentation")
+
+| Spec area | Status |
+|---|---|
+| **Module 1 — Scope & Authorization Enforcer** | ✅ `ScopeGuard` + `RateLimiter` + `ScanWindowGuard` on every route; signed snapshots; DB-backed `projects` / `scope_assets` / `authorizations` |
+| **Module 2 — Reconnaissance Engine** | ✅ Nmap, httpx, Subfinder, Katana, **WhatWeb**, **Masscan** (6/6 tools) → persisted `attack_surfaces` map |
+| **Module 3 — Vulnerability Discovery** | ✅ ZAP, Nuclei, Nikto, testssl.sh, SQLMap (detection), **Schemathesis**, **Nmap NSE**, BOLA/IDOR validator; OWASP Web Top 10 2021 + API Top 10 2023 classifiers |
+| **Module 4 — Attack Chain Planner** | ✅ LLM planner grounded in the MITRE capability matrix; NetworkX `build_attack_graph`; `replan_chain`; YAML output |
+| **Module 5 — Exploit Executor & Validator** | ✅ `execute_step` / `capture_evidence` (SHA-256) / `validate_success` / `update_chain_status`; per-step scope re-check + timeout |
+| **Module 6 — Firewall/WAF Bypass Intelligence** | ✅ **wafw00f** fingerprinting (150+ WAFs) + builtin detector; `test_protection_boundary`; **adaptive bypass test** (evasion encodings); `suggest_bypass_technique`; SQLi WAF-bypass via sqlmap `--tamper`; XSS WAF-evasion via XSStrike |
+| **Module 7 — PoC Generator** | ✅ `generate_poc` / `validate_poc` / `store_poc` (`poc_scripts`) |
+| **Module 8 — Report Generator** | ✅ Markdown + JSON + SARIF 2.1.0 |
+| **§5.1 Multi-agent** | ✅ 6 agents: Recon, VulnAnalysis, ChainPlanner, Bypass, PoC, Report |
+| **§5.2 Capability matrix** | ✅ MITRE 3-tier, injected into planner prompts |
+| **§5.3 RAG payload repository** | ✅ ChromaDB, offline embedding |
+| **§5.4 Hallucination control** | ✅ `GET /chains/{id}/hypothesis` emits the exact `ai_hypothesis` / `confidence` / `evidence_ids[]` / `validation_required` / `suggested_chain` contract |
+| **§6 Database schema** | ✅ all spec tables incl. `attack_surfaces`, `validated_findings`, `evidence`, `poc_scripts`, `tool_executions`, `audit_logs` |
+
+Exploitation-tier tools are wired in **detection mode only** — the platform's contract is that
+the AI proposes a `HYPOTHESIS` for a human to validate, never auto-weaponizes. SQLMap runs
+detection-only (optionally with WAF-bypass `--tamper`); **XSStrike** confirms reflected XSS and
+reports the WAF-evading vector but stops there. Fully-automated exploitation (SQLMap `--dump`/
+`--os-shell`, Metasploit auto-exploitation, Commix OS-command execution) remains **out of scope**.
+
+*Environment notes:* `whatweb`'s packaged binary on this host is incomplete, so `/scan/whatweb`
+transparently falls back to a built-in HTTP fingerprinter (`engine: "builtin"`). `masscan` needs
+`CAP_NET_RAW` (`sudo setcap cap_net_raw,cap_net_admin+eip $(command -v masscan)`) to actually
+sweep; without it the route returns a clear privilege error instead of failing.
+
 ## Pipeline Flow
 1. `POST /scan/zap/full` triggers a background task
 2. ZAP spider crawls the target (timeout: 600s)
@@ -153,7 +246,7 @@ the chain becomes `FAILED`; otherwise it stays `HYPOTHESIS`.
    ```bash
    curl -s "http://localhost:8090/JSON/core/action/newSession/?name=&overwrite=true"
    ```
-2. Only one `main.py` should exist (root, not `app/main.py`) — `uvicorn main:app` loads the root file.
+2. There is a single entrypoint: the root `main.py` (`uvicorn main:app`). The old stale `app/main.py` duplicate has been removed — do not recreate it.
 3. All blocking calls inside async endpoints/background tasks must use `await asyncio.to_thread(...)`.
 4. New SQLAlchemy model fields require manual `DROP TABLE` + recreate (no auto-migration).
 5. Always `python3 -m py_compile <file>.py` after manual edits before restarting.

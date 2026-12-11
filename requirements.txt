@@ -132,3 +132,4 @@ websockets==17.4
 Werkzeug==3.1.9
 yarl==1.25.1
 zipp==4.1.2
+wafw00f==2.4.2

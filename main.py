@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Request
+from fastapi.responses import PlainTextResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import os as _os
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -14,6 +14,7 @@ from app.models.finding import Base, Finding, CandidateFinding, FindingStatus, S
 from app.models.chain import AttackChain, AttackChainStep, ChainStatus, StepStatus
 from app.models.artifacts import Evidence, PocScript
 from app.models.engagement import Project, ScopeAsset, Authorization, ToolExecution
+from app.models.surface import AttackSurface, ValidatedFinding
 from app.core.owasp import classify
 from app.core.scope_guard import ScopeGuard
 from app.core.scope_guard import RateLimiter, ScanWindowGuard, generate_signed_snapshot
@@ -37,6 +38,71 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Attack Chain Orchestrator", lifespan=lifespan)
 
+
+# --- Safety middleware: optional API-token auth + SAFE_MODE active-scan gate ---
+# Active/intrusive endpoints that are blocked while SAFE_MODE is on. Passive recon
+# (whatweb/httpx/subfinder/wafw00f-detect/testssl), the asset map, chain planning,
+# reporting, RAG and project mgmt stay available.
+_ACTIVE_EXACT = {
+    "/scan/zap/full", "/scan/nuclei", "/scan/nikto", "/scan/sqlmap",
+    "/scan/xsstrike", "/scan/masscan", "/scan/katana",
+    "/authz/idor-test", "/firewall/test-boundary", "/firewall/adaptive-boundary",
+}
+# The WAF-testing endpoints — the only active ones allowed in "waf" mode.
+_WAF_TEST_PATHS = {"/firewall/test-boundary", "/firewall/adaptive-boundary"}
+# Endpoints exempt from API-token auth (health, static dashboard, API docs).
+_AUTH_EXEMPT_PREFIXES = ("/ui", "/docs", "/redoc", "/openapi.json", "/health", "/favicon")
+
+
+def _scan_mode() -> str:
+    m = (settings.scan_mode or "").strip().lower()
+    if m in ("safe", "waf", "active"):
+        return m
+    return "safe" if settings.safe_mode else "active"
+
+
+def _is_active_path(path: str, method: str) -> bool:
+    if method != "POST":
+        return False
+    if path in _ACTIVE_EXACT:
+        return True
+    if path.startswith("/scan/nmap"):        # /scan/nmap, /scan/nmap/nse, /scan/nmap/chain
+        return True
+    if path.startswith("/chains/") and path.endswith("/execute"):
+        return True
+    return False
+
+
+@app.middleware("http")
+async def safety_gate(request: Request, call_next):
+    path, method = request.url.path, request.method
+    # 1) Optional API-token auth (when API_TOKEN is set).
+    if settings.api_token and not path.startswith(_AUTH_EXEMPT_PREFIXES):
+        if request.headers.get("x-api-token") != settings.api_token:
+            return JSONResponse(status_code=401,
+                                content={"detail": "Missing or invalid X-API-Token header"})
+    # 2) Scan-mode gate.
+    mode = _scan_mode()
+    if mode != "active" and _is_active_path(path, method):
+        # In "waf" mode the WAF-testing endpoints are allowed; everything else active is not.
+        if mode == "waf" and path in _WAF_TEST_PATHS:
+            pass
+        elif mode == "waf":
+            return JSONResponse(status_code=403, content={
+                "detail": "SCAN_MODE=waf (WAF-testing only): this endpoint is blocked because "
+                          "it goes beyond WAF testing. Allowed: /firewall/detect, "
+                          "/firewall/test-boundary, /firewall/adaptive-boundary. To run other "
+                          "active scans set SCAN_MODE=active — only if your authorization covers it.",
+                "scan_mode": "waf", "blocked_path": path})
+        else:  # safe
+            return JSONResponse(status_code=403, content={
+                "detail": "SCAN_MODE=safe: active/intrusive scanning is disabled. Passive recon, "
+                          "detection, planning and reporting still work. Set SCAN_MODE=waf for "
+                          "WAF-testing, or SCAN_MODE=active for a full engagement — only within "
+                          "your authorized scope.",
+                "scan_mode": "safe", "blocked_path": path})
+    return await call_next(request)
+
 # Engagement scope comes from config (ENGAGEMENT_SCOPE), defaulting to the local lab.
 TEST_SCOPE = [s.strip() for s in settings.engagement_scope.split(",") if s.strip()] \
     or ["127.0.0.1/32", "localhost"]
@@ -55,10 +121,33 @@ async_session_maker = async_sessionmaker(engine, expire_on_commit=False)
 scan_status_store: dict = {}
 
 
+async def _guard(db: "AsyncSession", tool: str, target: str) -> None:
+    """Shared scope + rate-limit + audit gate for tool routes. Raises HTTPException
+    (403/429) and writes an AuditLog row on rejection; logs ALLOWED on success.
+    Mirrors the inline pattern used by the older scan routes, in one place."""
+    try:
+        scope_guard.validate_or_raise(target)
+    except Exception as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name=tool,
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
+    if not rate_limiter.allow(tool, target):
+        db.add(AuditLog(event_type="RATE_LIMIT", target=target, tool_name=tool,
+                        result="REJECTED", reason="rate limit exceeded"))
+        await db.commit()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name=tool, result="ALLOWED"))
+    await db.commit()
+
+
 @app.get("/health")
 async def health():
     from app.core.engagement import describe
-    return {"status": "ok", "engagement": describe(), "scope": TEST_SCOPE}
+    return {"status": "ok", "engagement": describe(), "scope": TEST_SCOPE,
+            "scan_mode": _scan_mode(),
+            "safe_mode": settings.safe_mode,
+            "api_token_required": bool(settings.api_token)}
 
 
 @app.post("/scan/nmap")
@@ -217,9 +306,48 @@ async def validate_finding(finding_id: int, update: ValidationUpdate, db: AsyncS
     except ValueError:
         raise HTTPException(status_code=400, detail="status must be VALIDATED or REJECTED")
 
+    # Promote a confirmed finding into the first-class validated_findings table
+    # (spec Section 6). Idempotent: don't duplicate on repeated VALIDATED PATCHes.
+    if finding.status == FindingStatus.VALIDATED:
+        exists = (await db.execute(
+            select(ValidatedFinding.id).where(
+                ValidatedFinding.candidate_finding_id == finding.id)
+        )).scalars().first()
+        if not exists:
+            db.add(ValidatedFinding(
+                candidate_finding_id=finding.id, target=finding.target,
+                source_tool=finding.source_tool, alert_name=finding.alert_name,
+                url=finding.url, param=finding.param, risk=finding.risk,
+                owasp_category=finding.owasp_category, note=update.note))
+    elif finding.status == FindingStatus.REJECTED:
+        # If it was previously promoted then rejected, retract it.
+        stale = (await db.execute(
+            select(ValidatedFinding).where(
+                ValidatedFinding.candidate_finding_id == finding.id)
+        )).scalars().first()
+        if stale:
+            await db.delete(stale)
+
     await db.commit()
     await db.refresh(finding)
     return finding
+
+
+@app.get("/validated-findings")
+async def list_validated_findings(target: Optional[str] = None,
+                                  db: AsyncSession = Depends(get_db)):
+    """The analyst-confirmed subset of findings (spec Section 6: validated_findings)."""
+    q = select(ValidatedFinding)
+    if target:
+        q = q.where(ValidatedFinding.target.like(f"{target}%"))
+    rows = (await db.execute(q.order_by(ValidatedFinding.id.desc()))).scalars().all()
+    return [{
+        "id": v.id, "candidate_finding_id": v.candidate_finding_id, "target": v.target,
+        "source_tool": v.source_tool, "alert_name": v.alert_name, "url": v.url,
+        "param": v.param, "risk": v.risk.value if v.risk else None,
+        "owasp_category": v.owasp_category, "validated_by": v.validated_by,
+        "note": v.note, "validated_at": v.validated_at,
+    } for v in rows]
 
 
 class ManualFindingInput(BaseModel):
@@ -281,16 +409,64 @@ async def _build_asset_map_via_http(target: str, ports: str, db):
 app.include_router(build_chain_router(scope_guard, rate_limiter, get_db, _build_asset_map_via_http))
 
 
+# --- Attack surface map: build + persist (spec Section 6: attack_surfaces) ---
+import json as _json
+
+
+@app.post("/attack-surfaces")
+async def build_attack_surface(target: str, ports: str = "22,80,443,3000,8080",
+                               db: AsyncSession = Depends(get_db)):
+    """Build the target's asset/surface map and persist a snapshot to
+    attack_surfaces (previously in-memory only)."""
+    await _guard(db, "attack-surface", target)
+    surface = await _build_asset_map_via_http(target, ports, db)
+    hosts = surface.get("hosts", {}) if isinstance(surface, dict) else {}
+    endpoint_count = 0
+    for h in hosts.values():
+        if isinstance(h, dict):
+            web = h.get("web") or {}
+            endpoint_count += len(web.get("endpoints", []) if isinstance(web, dict) else [])
+            endpoint_count += len(h.get("findings", []) or [])
+    row = AttackSurface(target=target, host_count=len(hosts),
+                        endpoint_count=endpoint_count,
+                        surface=_json.dumps(surface)[:1_000_000], source="asset_map")
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return {"id": row.id, "target": target, "host_count": row.host_count,
+            "endpoint_count": row.endpoint_count, "surface": surface}
+
+
+@app.get("/attack-surfaces")
+async def list_attack_surfaces(target: Optional[str] = None,
+                               db: AsyncSession = Depends(get_db)):
+    """List persisted attack-surface snapshots (newest first)."""
+    q = select(AttackSurface)
+    if target:
+        q = q.where(AttackSurface.target.like(f"{target}%"))
+    rows = (await db.execute(q.order_by(AttackSurface.id.desc()).limit(50))).scalars().all()
+    return [{"id": s.id, "target": s.target, "host_count": s.host_count,
+             "endpoint_count": s.endpoint_count, "source": s.source,
+             "created_at": s.created_at,
+             "surface": _json.loads(s.surface) if s.surface else None} for s in rows]
+
+
 # --- Module 3: Nuclei (sandboxed) ---
 from app.tools.nuclei_adapter import NucleiAdapter
 from app.tools.nikto_adapter import NiktoAdapter
 from app.tools.sqlmap_adapter import SqlmapAdapter
 from app.tools.testssl_adapter import TestsslAdapter
 from app.tools.katana_adapter import KatanaAdapter
+from app.tools.whatweb_adapter import WhatWebAdapter
+from app.tools.masscan_adapter import MasscanAdapter
+from app.tools.schemathesis_adapter import SchemathesisAdapter
 nuclei = NucleiAdapter(scope_guard)
 sqlmap = SqlmapAdapter(scope_guard)
 testssl = TestsslAdapter(scope_guard)
 katana = KatanaAdapter(scope_guard)
+whatweb = WhatWebAdapter(scope_guard)
+masscan = MasscanAdapter(scope_guard)
+schemathesis = SchemathesisAdapter(scope_guard)
 
 @app.post("/scan/nuclei")
 async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
@@ -395,9 +571,12 @@ async def scan_nikto(target: str, db: AsyncSession = Depends(get_db)):
 
 
 @app.post("/scan/sqlmap")
-async def scan_sqlmap(target: str, db: AsyncSession = Depends(get_db)):
+async def scan_sqlmap(target: str, tamper: Optional[str] = None,
+                      db: AsyncSession = Depends(get_db)):
     """SQLMap DETECTION-only scan (--level=1 --risk=1, no dump/shell).
-    target: full URL with a query parameter, e.g. http://host/rest/products/search?q=test"""
+    target: full URL with a query parameter, e.g. http://host/rest/products/search?q=test
+    tamper: optional CSV of whitelisted WAF-bypass tamper scripts
+    (e.g. `space2comment,randomcase,charencode`). Evasion only — still detection-only."""
     try:
         scope_guard.validate_or_raise(target)
     except Exception as e:
@@ -410,10 +589,14 @@ async def scan_sqlmap(target: str, db: AsyncSession = Depends(get_db)):
                         result="REJECTED", reason="rate limit exceeded"))
         await db.commit()
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
-    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="sqlmap", result="ALLOWED"))
+    from app.tools.sqlmap_adapter import sanitize_tampers
+    tampers = sanitize_tampers(tamper)
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=target, tool_name="sqlmap",
+                    result="ALLOWED",
+                    reason=(f"tamper={','.join(tampers)}" if tampers else None)))
     await db.commit()
 
-    findings = await asyncio.to_thread(sqlmap.execute, target)
+    findings = await asyncio.to_thread(sqlmap.execute, target, tamper)
 
     # Adapter signals a sandbox-level failure as a single {"error": ...} entry.
     if findings and findings[0].get("error"):
@@ -450,9 +633,46 @@ async def scan_sqlmap(target: str, db: AsyncSession = Depends(get_db)):
     return {
         "target": target,
         "scan_id": scan_id,
+        "waf_bypass_tampers": tampers,
         "findings_saved": len(saved),
         "findings": findings,
     }
+
+
+@app.post("/scan/xsstrike")
+async def scan_xsstrike(target: str, post_data: Optional[str] = None,
+                        db: AsyncSession = Depends(get_db)):
+    """XSStrike XSS detection with WAF-evading payload generation (detection use).
+    target: parameterized URL, e.g. http://host/page?q=test. Reports the evading
+    vectors it found to reflect/fire; confirmed hits persist as A03 findings."""
+    await _guard(db, "xsstrike", target)
+    t0 = _time.time()
+    from app.tools.xsstrike_adapter import XsstrikeAdapter
+    result = await asyncio.to_thread(XsstrikeAdapter(scope_guard).execute, target, post_data)
+    err = not result.get("ok")
+    scan_id = str(uuid.uuid4())
+    saved = 0
+    if not err and result.get("vulnerable"):
+        for vec in (result.get("vectors") or ["(reflected XSS confirmed)"]):
+            db.add(CandidateFinding(
+                scan_id=scan_id, target=target, source_tool="xsstrike",
+                alert_name="Cross-Site Scripting (XSS)", url=target, param=None,
+                risk=Severity.HIGH, confidence=str(result.get("confidence") or ""),
+                owasp_category=classify({"name": "cross-site scripting", "tags": ["xss"]}),
+                affected_urls_count=1, raw_evidence=f"vector: {vec}"[:2000],
+                status=FindingStatus.HYPOTHESIS))
+            saved += 1
+    db.add(ToolExecution(tool_name="xsstrike", target=target,
+                         status="ERROR" if err else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000), findings_count=saved,
+                         summary=(result.get("error") if err
+                                  else f"vulnerable={result.get('vulnerable')} "
+                                       f"vectors={len(result.get('vectors', []))} "
+                                       f"waf={result.get('waf', {}).get('status')}")[:500]))
+    await db.commit()
+    if err:
+        raise HTTPException(status_code=502, detail=result.get("error") or "xsstrike failed")
+    return {"target": target, "scan_id": scan_id, "findings_saved": saved, **result}
 
 
 @app.post("/scan/testssl")
@@ -922,7 +1142,7 @@ async def bypass_suggest(category: Optional[str] = None, detail: Optional[str] =
 # =========================================================================
 # PoC Generator (spec Module 7) + evidence retrieval.
 # =========================================================================
-from app.services.poc_generator import build_chain_poc, make_poc_id
+from app.services.poc_generator import build_chain_poc, make_poc_id, validate_poc as _validate_poc
 
 
 @app.post("/chains/{chain_id}/poc")
@@ -943,7 +1163,57 @@ async def generate_poc(chain_id: str, db: AsyncSession = Depends(get_db)):
     db.add(PocScript(poc_id=poc_id, target=chain.target, chain_id=chain_id,
                      title=poc["title"], language=poc["language"], content=poc["content"]))
     await db.commit()
-    return {"poc_id": poc_id, "chain_id": chain_id, **poc}
+    validation = _validate_poc(poc, steps)
+    return {"poc_id": poc_id, "chain_id": chain_id, "validation": validation, **poc}
+
+
+@app.post("/chains/{chain_id}/poc/validate")
+async def validate_chain_poc(chain_id: str, db: AsyncSession = Depends(get_db)):
+    """Structurally validate the latest stored PoC for a chain (spec Module 7:
+    validate_poc) — checks it is reproducible, not that it exploits anything."""
+    poc = (await db.execute(
+        select(PocScript).where(PocScript.chain_id == chain_id).order_by(PocScript.id.desc())
+    )).scalars().first()
+    if not poc:
+        raise HTTPException(status_code=404, detail="No PoC stored for this chain; generate one first")
+    steps = (await db.execute(
+        select(AttackChainStep).where(AttackChainStep.chain_id == chain_id)
+        .order_by(AttackChainStep.step_number)
+    )).scalars().all()
+    verdict = _validate_poc({"title": poc.title, "content": poc.content}, steps)
+    return {"poc_id": poc.poc_id, "chain_id": chain_id, **verdict}
+
+
+@app.get("/chains/{chain_id}/hypothesis")
+async def chain_hypothesis(chain_id: str, db: AsyncSession = Depends(get_db)):
+    """Return the chain as the spec's hallucination-control envelope (Section 5.4):
+    ai_hypothesis / confidence / evidence_ids[] / validation_required / suggested_chain.
+    Makes explicit that the plan is a hypothesis for a human to validate."""
+    from app.services.chain_planner import ChainResponse, ChainStep
+    chain = (await db.execute(
+        select(AttackChain).where(AttackChain.chain_id == chain_id)
+    )).scalar_one_or_none()
+    if not chain:
+        raise HTTPException(status_code=404, detail="Chain not found")
+    steps = (await db.execute(
+        select(AttackChainStep).where(AttackChainStep.chain_id == chain_id)
+        .order_by(AttackChainStep.step_number)
+    )).scalars().all()
+    cr = ChainResponse(
+        target=chain.target, chain_id=chain.chain_id, objective=chain.objective,
+        confidence="HYPOTHESIS",
+        steps=[ChainStep(step_number=s.step_number, action=s.action or "",
+                         tool_suggested=s.tool or "", reason=s.reason or "",
+                         tool=s.tool, payload=s.payload, expected_output=s.expected_output,
+                         success_criteria=s.success_criteria, bypass_technique=s.bypass_technique,
+                         dependency=s.dependency, status=(s.status.value if hasattr(s.status, "value") else str(s.status)))
+               for s in steps],
+    )
+    # Ground the hypothesis in this target's stored candidate findings (evidence ids).
+    ev = (await db.execute(
+        select(CandidateFinding.id).where(CandidateFinding.target.like(f"{chain.target}%"))
+    )).scalars().all()
+    return cr.to_hypothesis_envelope(evidence_ids=list(ev))
 
 
 @app.get("/poc/{poc_id}")
@@ -1051,6 +1321,218 @@ async def scan_katana(target: str, depth: int = 2, db: AsyncSession = Depends(ge
             "endpoints": [f["url"] for f in findings]}
 
 
+# --- Module 2: WhatWeb (tech fingerprint) + Masscan (fast port sweep) ---
+@app.post("/scan/whatweb")
+async def scan_whatweb(target: str, db: AsyncSession = Depends(get_db)):
+    """WhatWeb technology fingerprint (recon). Uses the whatweb CLI, or a built-in
+    HTTP fingerprinter when whatweb is unavailable. Findings persist for recon."""
+    await _guard(db, "whatweb", target)
+    t0 = _time.time()
+    findings = await asyncio.to_thread(whatweb.execute, target)
+    err = bool(findings and findings[0].get("error"))
+    scan_id = str(uuid.uuid4())
+    saved = 0
+    if not err:
+        for f in findings:
+            db.add(CandidateFinding(
+                scan_id=scan_id, target=target, source_tool="whatweb",
+                alert_name=(f.get("name") or "technology")[:255],
+                url=f.get("url", target), param=None, risk=Severity.INFO, confidence=None,
+                owasp_category=classify(f), affected_urls_count=1,
+                raw_evidence=f.get("message"), status=FindingStatus.HYPOTHESIS))
+            saved += 1
+    db.add(ToolExecution(tool_name="whatweb", target=target,
+                         status="ERROR" if err else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=saved,
+                         summary=(findings[0]["error"] if err else f"{saved} technologies")[:500]))
+    await db.commit()
+    if err:
+        raise HTTPException(status_code=502, detail=findings[0]["error"])
+    engine = findings[0].get("engine") if findings else None
+    return {"target": target, "scan_id": scan_id, "engine": engine,
+            "count": saved, "technologies": findings}
+
+
+@app.post("/scan/masscan")
+async def scan_masscan(target: str, ports: str = "1-1000", rate: int = 1000,
+                       db: AsyncSession = Depends(get_db)):
+    """Masscan fast port sweep (recon). Needs CAP_NET_RAW; returns a clear error if
+    it cannot open raw sockets. Open ports persist as network Findings."""
+    await _guard(db, "masscan", target)
+    t0 = _time.time()
+    findings = await asyncio.to_thread(masscan.execute, target, ports, rate)
+    err = bool(findings and findings[0].get("error"))
+    saved = 0
+    if not err:
+        for f in findings:
+            if f.get("port") is None:
+                continue
+            db.add(Finding(host=f.get("host", target), port=int(f["port"]),
+                           protocol=f.get("protocol", "tcp"),
+                           service=f.get("service", "unknown"), domain="network"))
+            saved += 1
+    db.add(ToolExecution(tool_name="masscan", target=target,
+                         status="ERROR" if err else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000), findings_count=saved,
+                         summary=(findings[0]["error"] if err else f"{saved} open ports")[:500]))
+    await db.commit()
+    if err:
+        raise HTTPException(status_code=502, detail=findings[0]["error"])
+    return {"target": target, "open_ports": saved, "ports": findings}
+
+
+# --- Module 3: Schemathesis (OpenAPI property testing) + Nmap NSE ---
+@app.post("/scan/schemathesis")
+async def scan_schemathesis(schema_url: str, base_url: str | None = None,
+                            max_examples: int = 20, db: AsyncSession = Depends(get_db)):
+    """Schemathesis API testing from an OpenAPI/Swagger schema. Reports cleanly if
+    the target serves only Swagger UI HTML (no machine-readable schema)."""
+    await _guard(db, "schemathesis", schema_url)
+    t0 = _time.time()
+    findings = await asyncio.to_thread(schemathesis.execute, schema_url, base_url, max_examples)
+    err = bool(findings and findings[0].get("error"))
+    scan_id = str(uuid.uuid4())
+    saved = 0
+    if not err:
+        from app.core.owasp import classify_api
+        for f in findings:
+            db.add(CandidateFinding(
+                scan_id=scan_id, target=base_url or schema_url, source_tool="schemathesis",
+                alert_name=(f.get("name") or "API issue")[:255],
+                url=f.get("path") or schema_url, param=None, risk=Severity.MEDIUM, confidence=None,
+                owasp_category=classify_api(f), affected_urls_count=1,
+                raw_evidence=f.get("message"), status=FindingStatus.HYPOTHESIS))
+            saved += 1
+    db.add(ToolExecution(tool_name="schemathesis", target=schema_url,
+                         status="ERROR" if err else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000), findings_count=saved,
+                         summary=(findings[0]["error"] if err else f"{saved} API findings")[:500]))
+    await db.commit()
+    if err:
+        return {"schema_url": schema_url, "skipped": True, "reason": findings[0]["error"],
+                "count": 0, "findings": []}
+    return {"schema_url": schema_url, "base_url": base_url, "scan_id": scan_id,
+            "count": saved, "findings": findings}
+
+
+@app.post("/scan/nmap/nse")
+async def scan_nmap_nse(target: str, scripts: str = "safe",
+                        ports: str = "80,443,3000,8080", db: AsyncSession = Depends(get_db)):
+    """Nmap NSE (whitelisted safe/read-only scripts, e.g. http-security-headers,
+    http-waf-detect). Script output persists as candidate findings."""
+    await _guard(db, "nmap-nse", target)
+    t0 = _time.time()
+    findings = await asyncio.to_thread(nmap.execute_nse, target, scripts, ports)
+    err = bool(findings and findings[0].get("error"))
+    scan_id = str(uuid.uuid4())
+    saved = 0
+    if not err:
+        for f in findings:
+            db.add(CandidateFinding(
+                scan_id=scan_id, target=target, source_tool="nmap-nse",
+                alert_name=(f.get("name") or "nse")[:255],
+                url=f"{target}:{f.get('port')}" if f.get("port") else target, param=None,
+                risk=Severity.INFO, confidence=None, owasp_category=classify(f),
+                affected_urls_count=1, raw_evidence=f.get("message"),
+                status=FindingStatus.HYPOTHESIS))
+            saved += 1
+    db.add(ToolExecution(tool_name="nmap-nse", target=target,
+                         status="ERROR" if err else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000), findings_count=saved,
+                         summary=(findings[0]["error"] if err else f"{saved} NSE results")[:500]))
+    await db.commit()
+    if err:
+        raise HTTPException(status_code=502, detail=findings[0]["error"])
+    return {"target": target, "scripts": scripts, "scan_id": scan_id,
+            "count": saved, "results": findings}
+
+
+# --- Module 6: Firewall / WAF Bypass Intelligence ---
+@app.post("/firewall/detect")
+async def firewall_detect(target: str, db: AsyncSession = Depends(get_db)):
+    """Detect/fingerprint a WAF/CDN fronting the target. Primary engine is wafw00f
+    (150+ products); the built-in signature parser + benign canary supplement it.
+    Detection only."""
+    await _guard(db, "waf-detect", target)
+    from app.services.waf import detect_protection
+    from app.tools.wafw00f_adapter import Wafw00fAdapter
+    t0 = _time.time()
+    # wafw00f (thorough fingerprinting) + native detector (headers/canary) in parallel-ish.
+    ww = await asyncio.to_thread(Wafw00fAdapter(scope_guard).execute, target)
+    native = await asyncio.to_thread(detect_protection, target)
+
+    ww_names = [d["waf"] for d in ww.get("detected", [])] if ww.get("ok") else []
+    native_names = native.get("detected", []) if not native.get("error") else []
+    all_names = sorted(set(ww_names) | set(native_names))
+    protected = bool(all_names) or native.get("canary_reacted", False)
+    result = {
+        "target": target,
+        "protected": protected,
+        "detected": all_names,
+        "engines": {
+            "wafw00f": {"ok": ww.get("ok"), "detected": ww_names,
+                        "error": ww.get("error")},
+            "builtin": {"detected": native_names,
+                        "canary_reacted": native.get("canary_reacted"),
+                        "signals": native.get("signals", []),
+                        "error": native.get("error")},
+        },
+        "note": "Detection/fingerprinting only; no bypass performed. Within authorized scope.",
+    }
+    db.add(ToolExecution(tool_name="waf-detect", target=target, status="OK",
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=len(all_names),
+                         summary=f"protected={protected} {all_names}"[:500]))
+    await db.commit()
+    return result
+
+
+@app.post("/firewall/test-boundary")
+async def firewall_test_boundary(target: str, param: Optional[str] = None,
+                                 db: AsyncSession = Depends(get_db)):
+    """Probe where a protection's filtering boundary is using benign detection
+    probes (test_protection_boundary). Observational — no exploitation."""
+    await _guard(db, "waf-boundary", target)
+    from app.services.waf import test_protection_boundary
+    t0 = _time.time()
+    result = await asyncio.to_thread(test_protection_boundary, target, param)
+    db.add(ToolExecution(tool_name="waf-boundary", target=target,
+                         status="ERROR" if result.get("error") else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=result.get("blocked_count", 0),
+                         summary=(result.get("error") or result.get("boundary", ""))[:500]))
+    await db.commit()
+    return result
+
+
+@app.post("/firewall/adaptive-boundary")
+async def firewall_adaptive_boundary(target: str, param: Optional[str] = None,
+                                     categories: Optional[str] = None,
+                                     inject: str = "both",
+                                     db: AsyncSession = Depends(get_db)):
+    """Semi-automated, non-destructive WAF-bypass test: for each blocked probe,
+    try evasion encodings and report which slip past the WAF filter. Tests the
+    query parameter AND the URL path (inject=query|path|both) — some WAFs only
+    inspect one. 'bypassed' means the request was not blocked — NOT a confirmed
+    vuln. `categories` is an optional CSV subset of: sqli,xss,lfi,rce,generic-sqli-union."""
+    await _guard(db, "waf-adaptive", target)
+    from app.services.waf import adaptive_boundary_test
+    cats = [c.strip() for c in categories.split(",")] if categories else None
+    t0 = _time.time()
+    result = await asyncio.to_thread(adaptive_boundary_test, target, param, cats, inject)
+    bypassed = sum(len(c.get("bypassed_techniques", [])) for c in result.get("classes", []))
+    db.add(ToolExecution(tool_name="waf-adaptive", target=target,
+                         status="ERROR" if result.get("error") else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=bypassed,
+                         summary=(result.get("error")
+                                  or f"any_bypass={result.get('any_bypass_found')}; "
+                                     f"{bypassed} evasion(s) passed")[:500]))
+    await db.commit()
+    return result
+
+
 # --- DB-backed projects / scope / authorization (spec Module 1) ---
 class ProjectIn(BaseModel):
     name: str
@@ -1132,7 +1614,7 @@ async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
 
     from app.services.agents import (ReconAgent, VulnAnalysisAgent, ChainPlannerAgent,
-                                      BypassAgent, ReportAgent)
+                                      BypassAgent, PoCAgent, ReportAgent)
     from app.tools.httpx_adapter import HttpxAdapter
 
     t0 = _time.time()
@@ -1158,6 +1640,20 @@ async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
             await save_chain_to_db(db, ca.data, target, source="orchestrator")
             chain_id = ca.data.chain_id
     results.append(BypassAgent().run("sqli"))
+
+    # PoCAgent: draft + structurally validate a PoC from the freshly planned chain.
+    # chain_id is set only inside the ca-success branch, so its truthiness implies
+    # `ca` exists and produced a chain.
+    if chain_id:
+        pa = PoCAgent().run(ca.data, ca.data.steps)
+        results.append(pa)
+        if pa.status == "OK" and pa.data and pa.data.get("poc"):
+            poc = pa.data["poc"]
+            db.add(PocScript(poc_id=make_poc_id(), target=target, chain_id=chain_id,
+                             title=poc["title"], language=poc["language"],
+                             content=poc["content"]))
+    else:
+        results.append(PoCAgent().run(None, None))
 
     chains_n = (await db.execute(
         select(func.count(AttackChain.id)).where(AttackChain.target.like(f"{target}%"))

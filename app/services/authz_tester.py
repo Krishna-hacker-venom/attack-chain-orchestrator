@@ -21,7 +21,7 @@ from typing import Optional
 import httpx
 
 from app.core.scope_guard import ScopeGuard
-from app.core.engagement import _header as _engagement_header
+from app.core.engagement import request_headers as _engagement_request_headers
 
 
 VULNERABLE = "VULNERABLE"
@@ -87,11 +87,10 @@ class AuthzTester:
 
     def _send(self, method: str, url: str, token: Optional[str],
               auth_header: str, token_prefix: str, verify: bool) -> httpx.Response:
-        headers = {}
-        hdr = _engagement_header()
-        if hdr and ":" in hdr:
-            name, _, value = hdr.partition(":")
-            headers[name.strip()] = value.strip()
+        # Engagement identification + (optionally) the configured auth-session header.
+        # A per-call `token` for THIS identity still wins over a configured auth
+        # header on the same header name (IDOR tests swap identities explicitly).
+        headers = dict(_engagement_request_headers())
         if token:
             headers[auth_header] = f"{token_prefix}{token}"
         return httpx.request(method.upper(), url, headers=headers, timeout=20,

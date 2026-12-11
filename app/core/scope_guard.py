@@ -66,6 +66,62 @@ class ScopeGuard:
                 detail=f"Target {target} is out of scope. Access denied.",
             )
 
+
+class ScopeEscapeError(Exception):
+    """Raised when following an HTTP redirect would leave the authorized scope.
+
+    A target can 30x to an out-of-scope host (open-redirect, auth bounce, CDN
+    edge). If an adapter blindly `follow_redirects=True`, the next request — with
+    the engagement's auth/identification headers attached — lands on a host we are
+    NOT authorized to touch. The scope check at the route only validates the first
+    URL, so redirect following must be guarded separately."""
+
+
+def _default_guard() -> "ScopeGuard":
+    """Build a ScopeGuard from the configured engagement scope (lazy import so this
+    module stays import-safe even if config is unavailable)."""
+    try:
+        from app.core.config import settings
+        targets = [t.strip() for t in (settings.engagement_scope or "").split(",") if t.strip()]
+    except Exception:
+        targets = []
+    return ScopeGuard(targets or ["127.0.0.1/32", "localhost"])
+
+
+def scope_redirect_hook(guard: "ScopeGuard | None" = None):
+    """An httpx *response* event-hook that aborts a redirect chain the moment it
+    would leave scope. httpx calls response hooks for each redirect response before
+    following it, so raising here stops the off-scope request from ever being sent.
+    In-scope redirects (e.g. http->https on the same host) pass through untouched."""
+    g = guard or _default_guard()
+
+    def _hook(response):
+        if not response.is_redirect:
+            return
+        location = response.headers.get("location", "")
+        if not location:
+            return
+        next_url = str(response.url.join(location))
+        if not g.is_allowed(next_url):
+            raise ScopeEscapeError(
+                f"redirect to out-of-scope target blocked: {next_url}"
+            )
+
+    return _hook
+
+
+def scoped_get(url: str, *, guard: "ScopeGuard | None" = None, **kwargs):
+    """Drop-in replacement for httpx.get that follows redirects only while they
+    stay in scope. A hop leaving scope raises ScopeEscapeError (chain aborted)."""
+    import httpx
+
+    kwargs.setdefault("follow_redirects", True)
+    hooks = dict(kwargs.pop("event_hooks", {}) or {})
+    hooks["response"] = list(hooks.get("response", [])) + [scope_redirect_hook(guard)]
+    with httpx.Client(event_hooks=hooks) as client:
+        return client.get(url, **kwargs)
+
+
 import time
 import hmac
 import hashlib

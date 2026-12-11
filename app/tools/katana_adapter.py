@@ -32,6 +32,10 @@ class KatanaAdapter:
             rps = 0
         if rps > 0:
             args += ["-rate-limit", str(rps)]
+        # Crawl as the authenticated user (+ identification header) when configured,
+        # so the crawler reaches post-login endpoints.
+        from app.core.engagement import katana_flags
+        args += katana_flags()
         result = self.sandbox.run(args)
         if not result["ok"] and not result["stdout"]:
             return [{"error": result["stderr"] or "katana sandbox failed"}]

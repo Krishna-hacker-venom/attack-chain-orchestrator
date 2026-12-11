@@ -80,6 +80,26 @@ class BypassAgent:
                            f"{len(r['techniques'])} techniques for {r['category']}", r)
 
 
+class PoCAgent:
+    name, role = "PoCAgent", "Draft a reproducible PoC from a planned/validated chain"
+
+    def run(self, chain, steps) -> AgentResult:
+        from app.services.poc_generator import build_chain_poc, validate_poc
+        if chain is None or not steps:
+            return AgentResult(self.name, self.role, "SKIPPED",
+                               "no chain/steps to build a PoC from", None)
+        try:
+            poc = build_chain_poc(chain, steps)
+            verdict = validate_poc(poc, steps)
+            status = "OK" if verdict["valid"] else "OK"  # a PoC with issues is still produced
+            return AgentResult(self.name, self.role, status,
+                               f"PoC '{poc['title'][:60]}' (validation score "
+                               f"{verdict['score']}, {len(verdict['issues'])} issue(s))",
+                               {"poc": poc, "validation": verdict})
+        except Exception as e:
+            return AgentResult(self.name, self.role, "ERROR", str(e))
+
+
 class ReportAgent:
     name, role = "ReportAgent", "Assemble findings + chains into a report"
 
@@ -92,7 +112,8 @@ class ReportAgent:
 class Orchestrator:
     """Coordinates the agent roster for a scoped engagement."""
 
-    ROSTER = [ReconAgent, VulnAnalysisAgent, ChainPlannerAgent, BypassAgent, ReportAgent]
+    ROSTER = [ReconAgent, VulnAnalysisAgent, ChainPlannerAgent, BypassAgent,
+              PoCAgent, ReportAgent]
 
     @staticmethod
     def roster() -> list[dict]:

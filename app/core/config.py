@@ -14,6 +14,14 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.groq.com/openai/v1"
     llm_model: str = "openai/gpt-oss-20b"
 
+    # Data-egress boundary for the LLM planner. Findings (open ports, discovered
+    # endpoints, vuln hypotheses) are sent to the configured LLM to plan the chain.
+    # The default provider (Groq) is THIRD-PARTY — that data leaves this machine.
+    # Set ALLOW_EXTERNAL_LLM=false to forbid any non-local LLM_BASE_URL: the planner
+    # then refuses to start unless LLM_BASE_URL points at localhost/a private host
+    # (e.g. a self-hosted model), so findings never leave the box.
+    allow_external_llm: bool = True
+
     # ZAP adapter ke liye
     zap_base_url: str = "http://localhost:8090"
     zap_api_key: str = ""
@@ -27,7 +35,35 @@ class Settings(BaseSettings):
     engagement_scope: str = "127.0.0.1/32,localhost"
     engagement_rps: int = 0            # 0 = no explicit cap (local lab); program ke liye e.g. 5
     engagement_header: str = ""        # "Name: value" — har outbound scan request par bheja jayega
-    
+    # Authenticated scanning: ek session/auth header line jo har outbound scan
+    # request par attach hota hai, taaki scanners logged-in user ki tarah test karein.
+    # Format "Name: value", e.g.:
+    #   ENGAGEMENT_AUTH=Cookie: session=eyJ...; token=abc
+    #   ENGAGEMENT_AUTH=Authorization: Bearer eyJ...
+    # Khaali = unauthenticated scanning (default). Secret hai — .env mein hi rakho,
+    # commit mat karo; /health sirf iski presence (true/false) dikhata hai, value nahi.
+    engagement_auth: str = ""
+
+    # --- Safety controls ---
+    # SAFE_MODE on (default) => active/intrusive tools (ZAP active scan, nuclei,
+    # nikto, sqlmap, xsstrike, masscan, nmap, NSE, IDOR, chain-execute, WAF
+    # boundary/adaptive probes) are BLOCKED with 403. Sirf passive recon +
+    # detection + reporting chalte hain. Active testing ke liye SAFE_MODE=false
+    # karo — AUR pehle confirm karo ke program automated active scanning allow karta hai.
+    safe_mode: bool = True
+    # SCAN_MODE agar set ho to SAFE_MODE ko override karta hai. Values:
+    #   "safe"   -> sirf passive recon + detection + reporting (active blocked)
+    #   "waf"    -> passive + SIRF WAF-testing (detect / test-boundary /
+    #               adaptive-boundary). Baaki active scanners (nuclei, sqlmap,
+    #               xsstrike, zap, nikto, nmap, masscan, idor, execute) BLOCKED.
+    #               Use this when your authorization is "WAF testing only".
+    #   "active" -> sab active tools allowed (full engagement).
+    # Khaali chhodo to SAFE_MODE se derive: true->safe, false->active.
+    scan_mode: str = ""
+    # Agar set ho, har request ko `X-API-Token: <value>` header chahiye (API ko
+    # protect karta hai). Khaali = no auth (sirf local lab ke liye theek).
+    api_token: str = ""
+
     class Config:
         env_file = ".env"
         extra = "ignore"   # .env mein extra fields (jo Settings mein declare nahi) ignore karo

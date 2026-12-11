@@ -16,6 +16,22 @@ from app.core.capability_matrix import matrix_as_prompt_context
 load_dotenv()
 
 
+def _is_local_llm(base_url: str) -> bool:
+    """True if the LLM endpoint is on this machine / a private network, so sending
+    findings to it does not leak them to a third party."""
+    import ipaddress
+    from urllib.parse import urlparse
+
+    host = (urlparse(base_url).hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0", ""}:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback
+    except ValueError:
+        return False
+
+
 class ChainStep(BaseModel):
     step_number: int
     action: str
@@ -40,6 +56,27 @@ class ChainResponse(BaseModel):
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.model_dump(), sort_keys=False, allow_unicode=True)
 
+    def to_hypothesis_envelope(self, evidence_ids: Optional[List] = None) -> dict:
+        """Spec Section 5.4 (Hallucination Control): wrap the plan in the exact
+        contract the spec mandates, making it explicit that the model only ever
+        proposes a hypothesis that a human must validate — it never self-confirms.
+
+            {
+              "ai_hypothesis": <objective / what the model thinks is exploitable>,
+              "confidence": "HYPOTHESIS",      # never "CONFIRMED" from the model
+              "evidence_ids": [...],           # findings/evidence the plan is grounded in
+              "validation_required": true,     # always — a human validates
+              "suggested_chain": {...}         # the structured, ordered steps
+            }
+        """
+        return {
+            "ai_hypothesis": self.objective or "Potential multi-step attack path",
+            "confidence": self.confidence or "HYPOTHESIS",
+            "evidence_ids": list(evidence_ids or []),
+            "validation_required": True,
+            "suggested_chain": self.model_dump(),
+        }
+
 
 class ChainPlanner:
     def __init__(self):
@@ -57,6 +94,19 @@ class ChainPlanner:
         if not api_key:
             raise ValueError(
                 "LLM API key nahi mili. .env mein LLM_API_KEY (ya GROQ_API_KEY) set karo."
+            )
+
+        # Data-egress boundary: scan findings are sent to this LLM to plan the chain.
+        # If the operator forbids external LLMs, refuse a non-local endpoint rather
+        # than silently shipping findings to a third party (e.g. Groq).
+        allow_external = getattr(_settings, "allow_external_llm", True) if _settings else True
+        if not allow_external and not _is_local_llm(base_url):
+            raise ValueError(
+                "ALLOW_EXTERNAL_LLM=false, lekin LLM_BASE_URL ek third-party host par "
+                f"point kar raha hai ({base_url}). Findings is machine se bahar jaayenge. "
+                "Ya to LLM_BASE_URL ko local/self-hosted model par set karo "
+                "(e.g. http://127.0.0.1:11434/v1), ya ALLOW_EXTERNAL_LLM=true karke "
+                "provider ko bhejna explicitly allow karo."
             )
 
         self.client = OpenAI(base_url=base_url, api_key=api_key)
