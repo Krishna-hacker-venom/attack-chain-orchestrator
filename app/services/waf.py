@@ -274,37 +274,63 @@ def _double_url(p: str) -> str:
     return urllib.parse.quote(urllib.parse.quote(p, safe=""), safe="")
 
 
+def _triple_url(p: str) -> str:
+    return urllib.parse.quote(_double_url(p), safe="")
+
+
 def _mixed_case(p: str) -> str:
     return "".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(p))
 
 
 # category -> list of (technique_label, transform(probe)->payload)
+# These change only the ENCODING / SYNTAX of a detection probe so we can report
+# which forms the WAF fails to catch. They never add exploitation — a "bypassed"
+# result means the request was not blocked, NOT a confirmed vuln.
 _EVASIONS = {
     "sqli": [
         ("inline-comment", lambda p: p.replace(" ", "/**/")),
+        ("versioned-comment", lambda p: re.sub(r"(?i)\b(OR|AND|UNION|SELECT|NULL)\b",
+                                                r"/*!50000\1*/", p)),
         ("mixed-case", _mixed_case),
+        ("logical-operator-swap", lambda p: p.replace(" OR ", "||").replace(" AND ", "&&")),
         ("whitespace-tab", lambda p: p.replace(" ", "\t")),
+        ("whitespace-newline", lambda p: p.replace(" ", "\n")),
+        ("whitespace-nbsp", lambda p: p.replace(" ", "\xa0")),
         ("url-encode", _url),
         ("double-url-encode", _double_url),
+        ("triple-url-encode", _triple_url),
         ("comment-suffix", lambda p: p + "-- -"),
     ],
     "xss": [
         ("tag-case", lambda p: p.replace("script", "ScRiPt")),
         ("img-onerror", lambda p: "<img src=x onerror=alert(1)>"),
         ("svg-onload", lambda p: "<svg/onload=alert(1)>"),
+        ("body-onpageshow", lambda p: "<body onpageshow=alert(1)>"),
+        ("details-ontoggle", lambda p: "<details open ontoggle=alert(1)>"),
+        ("fullwidth-unicode", lambda p: p.replace("<", "＜").replace(">", "＞")),
+        ("html-entity", lambda p: p.replace("<", "&lt;").replace(">", "&gt;")),
         ("url-encode", _url),
         ("double-url-encode", _double_url),
-        ("html-entity", lambda p: p.replace("<", "&lt;").replace(">", "&gt;")),
+        ("triple-url-encode", _triple_url),
     ],
     "lfi": [
         ("url-encode-slash", lambda p: p.replace("/", "%2f")),
         ("double-encode-slash", lambda p: p.replace("/", "%252f")),
+        ("overlong-utf8-slash", lambda p: p.replace("/", "%c0%af")),
+        ("iis-unicode-slash", lambda p: p.replace("/", "%u2215")),
+        ("backslash-slash", lambda p: p.replace("/", "\\")),
+        ("dot-encode", lambda p: p.replace(".", "%2e")),
         ("dot-slash-bypass", lambda p: p.replace("../", "....//")),
+        ("null-byte-suffix", lambda p: p + "\x00"),
         ("url-encode", _url),
     ],
     "rce": [
         ("ifs-substitution", lambda p: p.replace(" ", "${IFS}")),
         ("quote-insertion", lambda p: p.replace("cat", "c''at")),
+        ("backslash-insertion", lambda p: p.replace("cat", "c\\at")),
+        ("brace-expansion", lambda p: "{cat,/etc/passwd}"),
+        ("newline-separator", lambda p: p.replace(";", "\n")),
+        ("tab-ifs", lambda p: p.replace(" ", "\t")),
         ("url-encode", _url),
         ("double-url-encode", _double_url),
     ],
@@ -651,3 +677,85 @@ def rate_limit_bypass_test(target: str, budget: int = 30, burst: int = 10,
                 "API4:2023). Bounded test, not an evasion engine; it does not lift a WAF "
                 "IP-ban. Run only within authorized scope and program rules.",
     }
+
+
+# --- Parser-differential / rule-logic-gap test (DETECTION) --------------------
+# Reports places where the WAF and the backend disagree, or where a rule has a
+# coverage hole, so the gap can be reported and the rule tuned. Strictly
+# non-destructive: GET-only status probing. It does NOT perform request smuggling
+# or Transfer-Encoding desync (those can corrupt other users' requests / shared
+# infrastructure), and it does NOT discover or hit the origin behind the WAF
+# (going around the protection). Those are deliberately out of scope here.
+def parser_differential_probe(target: str, param: Optional[str] = None,
+                              timeout: int = 15) -> dict:
+    """Detect WAF rule-logic gaps non-destructively and report them as HYPOTHESES.
+
+    Probes (GET only, ~9 requests total):
+      - HPP: duplicate the parameter (probe first vs last). Many WAFs inspect only
+        one occurrence while the backend takes the other.
+      - method-override: resend with X-HTTP-Method-Override / X-Original-URL — some
+        rulesets are scoped to a method and can be sidestepped.
+      - inspection size cutoff: pad the value with benign bytes; a WAF that stops
+        inspecting after N KB lets a buried payload through past the cutoff.
+
+    A gap finding is only meaningful when the plain probe is itself blocked, so the
+    baseline block state is reported alongside. Authorized scope only.
+    """
+    p = param or _PROBE_PARAM
+    probe = "1' OR '1'='1"
+    benign = "aco-benign-123"
+    out: dict = {"target": target, "param": p, "probe": probe, "findings": []}
+
+    def status(extra_headers: Optional[dict] = None, **kw):
+        headers = _probe_headers()
+        if extra_headers:
+            headers.update(extra_headers)
+        try:
+            return scoped_get(target, timeout=timeout, headers=headers, **kw).status_code
+        except ScopeEscapeError:
+            return "scope-escape"
+        except Exception as e:  # noqa: BLE001 — report, don't crash the probe suite
+            return f"err:{type(e).__name__}"
+
+    base = status(params={p: probe})
+    base_blocked = isinstance(base, int) and base in _BLOCK_CODES
+    out["baseline"] = {"status": base, "blocked": base_blocked}
+
+    def _note_gap(label: str, s) -> None:
+        if base_blocked and isinstance(s, int) and s not in _BLOCK_CODES:
+            out["findings"].append(f"{label}: passed ({s}) while the plain probe was blocked ({base})")
+
+    # 1) HTTP Parameter Pollution — httpx sends a list value as a repeated key.
+    hpp_last = status(params={p: [benign, probe]})      # ?p=benign&p=probe
+    hpp_first = status(params={p: [probe, benign]})      # ?p=probe&p=benign
+    out["hpp"] = {"probe_last": hpp_last, "probe_first": hpp_first}
+    _note_gap("HPP (probe in last position)", hpp_last)
+    _note_gap("HPP (probe in first position)", hpp_first)
+
+    # 2) Method-override headers.
+    mo = {}
+    for h, v in (("X-HTTP-Method-Override", "PUT"),
+                 ("X-Method-Override", "PUT"),
+                 ("X-Original-URL", "/aco-mo")):
+        s = status(extra_headers={h: v}, params={p: probe})
+        mo[h] = s
+        _note_gap(f"method-override via {h}: {v}", s)
+    out["method_override"] = mo
+
+    # 3) Inspection size cutoff — bury the payload behind benign padding.
+    sc = {}
+    for n in (2048, 16384, 65536):
+        s = status(params={p: ("A" * n) + probe})
+        sc[str(n)] = s
+        _note_gap(f"inspection-size cutoff (~{n}B padding)", s)
+    out["size_cutoff"] = sc
+
+    out["note"] = (
+        "DETECTION only: non-destructive GET probes reporting WAF rule-logic gaps "
+        "(HPP, method-override, inspection size cutoff) as HYPOTHESES to validate and "
+        "report. No request smuggling, no origin-bypass. Gap findings are meaningful "
+        "only when the plain probe is blocked.")
+    if not base_blocked:
+        out["note"] = ("Plain probe was NOT blocked by the WAF here, so gap findings are "
+                       "N/A (nothing to bypass). " + out["note"])
+    return out

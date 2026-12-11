@@ -47,11 +47,11 @@ _ACTIVE_EXACT = {
     "/scan/zap/full", "/scan/nuclei", "/scan/nikto", "/scan/sqlmap",
     "/scan/xsstrike", "/scan/masscan", "/scan/katana",
     "/authz/idor-test", "/firewall/test-boundary", "/firewall/adaptive-boundary",
-    "/firewall/rate-limit-test",
+    "/firewall/rate-limit-test", "/firewall/parser-differential",
 }
 # The WAF-testing endpoints — the only active ones allowed in "waf" mode.
 _WAF_TEST_PATHS = {"/firewall/test-boundary", "/firewall/adaptive-boundary",
-                   "/firewall/rate-limit-test"}
+                   "/firewall/rate-limit-test", "/firewall/parser-differential"}
 # Endpoints exempt from API-token auth (health, static dashboard, API docs).
 _AUTH_EXEMPT_PREFIXES = ("/ui", "/docs", "/redoc", "/openapi.json", "/health", "/favicon")
 
@@ -94,8 +94,8 @@ async def safety_gate(request: Request, call_next):
                 "detail": "SCAN_MODE=waf (WAF-testing only): this endpoint is blocked because "
                           "it goes beyond WAF testing. Allowed: /firewall/detect, "
                           "/firewall/test-boundary, /firewall/adaptive-boundary, "
-                          "/firewall/rate-limit-test. To run other active scans set "
-                          "SCAN_MODE=active — only if your authorization covers it.",
+                          "/firewall/rate-limit-test, /firewall/parser-differential. To run "
+                          "other active scans set SCAN_MODE=active — only if your authorization covers it.",
                 "scan_mode": "waf", "blocked_path": path})
         else:  # safe
             return JSONResponse(status_code=403, content={
@@ -1560,6 +1560,28 @@ async def firewall_rate_limit_test(target: str, budget: int = 30, burst: int = 1
                          duration_ms=int((_time.time() - t0) * 1000),
                          findings_count=len(result.get("bypassable_via", []) or []),
                          summary=str(summary)[:500]))
+    await db.commit()
+    return result
+
+
+@app.post("/firewall/parser-differential")
+async def firewall_parser_differential(target: str, param: Optional[str] = None,
+                                       db: AsyncSession = Depends(get_db)):
+    """Non-destructive DETECTION of WAF rule-logic gaps — places the WAF and backend
+    disagree or a rule has a hole: HTTP Parameter Pollution (probe first vs last),
+    method-override headers (X-HTTP-Method-Override / X-Original-URL), and the WAF's
+    inspection size cutoff (payload buried behind benign padding). ~9 GET probes;
+    reports HYPOTHESES to validate and report. Does NOT smuggle requests or bypass
+    the WAF to the origin. Authorized scope only."""
+    await _guard(db, "waf-parserdiff", target)
+    from app.services.waf import parser_differential_probe
+    t0 = _time.time()
+    result = await asyncio.to_thread(parser_differential_probe, target, param)
+    db.add(ToolExecution(tool_name="waf-parserdiff", target=target, status="OK",
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=len(result.get("findings", []) or []),
+                         summary=("; ".join(result.get("findings", []))
+                                  or "no rule-logic gap found")[:500]))
     await db.commit()
     return result
 
