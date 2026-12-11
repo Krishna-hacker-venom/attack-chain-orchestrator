@@ -47,9 +47,11 @@ _ACTIVE_EXACT = {
     "/scan/zap/full", "/scan/nuclei", "/scan/nikto", "/scan/sqlmap",
     "/scan/xsstrike", "/scan/masscan", "/scan/katana",
     "/authz/idor-test", "/firewall/test-boundary", "/firewall/adaptive-boundary",
+    "/firewall/rate-limit-test",
 }
 # The WAF-testing endpoints — the only active ones allowed in "waf" mode.
-_WAF_TEST_PATHS = {"/firewall/test-boundary", "/firewall/adaptive-boundary"}
+_WAF_TEST_PATHS = {"/firewall/test-boundary", "/firewall/adaptive-boundary",
+                   "/firewall/rate-limit-test"}
 # Endpoints exempt from API-token auth (health, static dashboard, API docs).
 _AUTH_EXEMPT_PREFIXES = ("/ui", "/docs", "/redoc", "/openapi.json", "/health", "/favicon")
 
@@ -91,8 +93,9 @@ async def safety_gate(request: Request, call_next):
             return JSONResponse(status_code=403, content={
                 "detail": "SCAN_MODE=waf (WAF-testing only): this endpoint is blocked because "
                           "it goes beyond WAF testing. Allowed: /firewall/detect, "
-                          "/firewall/test-boundary, /firewall/adaptive-boundary. To run other "
-                          "active scans set SCAN_MODE=active — only if your authorization covers it.",
+                          "/firewall/test-boundary, /firewall/adaptive-boundary, "
+                          "/firewall/rate-limit-test. To run other active scans set "
+                          "SCAN_MODE=active — only if your authorization covers it.",
                 "scan_mode": "waf", "blocked_path": path})
         else:  # safe
             return JSONResponse(status_code=403, content={
@@ -1529,6 +1532,34 @@ async def firewall_adaptive_boundary(target: str, param: Optional[str] = None,
                          summary=(result.get("error")
                                   or f"any_bypass={result.get('any_bypass_found')}; "
                                      f"{bypassed} evasion(s) passed")[:500]))
+    await db.commit()
+    return result
+
+
+@app.post("/firewall/rate-limit-test")
+async def firewall_rate_limit_test(target: str, budget: int = 30, burst: int = 10,
+                                   db: AsyncSession = Depends(get_db)):
+    """Bounded, non-destructive DETECTION test: does the target's rate limiting hold,
+    or can it be bypassed by presenting as a different client (spoofed X-Forwarded-For
+    / X-Real-IP / True-Client-IP / CF-Connecting-IP / Forwarded / per-URL counter, …)?
+
+    Reports a HYPOTHESIS finding (OWASP API4:2023) for human validation. Hard-capped
+    at `budget` total requests (max 60); aborts immediately if the source IP is already
+    edge-banned. NOT an evasion engine — it will not lift a WAF IP-ban, and must only
+    be run within authorized scope and the program's rules."""
+    await _guard(db, "waf-ratelimit", target)
+    from app.services.waf import rate_limit_bypass_test
+    t0 = _time.time()
+    result = await asyncio.to_thread(rate_limit_bypass_test, target, budget, burst)
+    status = "ERROR" if result.get("error") else "OK"
+    summary = (result.get("error")
+               or ("edge-banned: aborted" if result.get("aborted")
+                   else f"rate_limited={result.get('rate_limited')} "
+                        f"bypassable_via={result.get('bypassable_via', [])}"))
+    db.add(ToolExecution(tool_name="waf-ratelimit", target=target, status=status,
+                         duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=len(result.get("bypassable_via", []) or []),
+                         summary=str(summary)[:500]))
     await db.commit()
     return result
 

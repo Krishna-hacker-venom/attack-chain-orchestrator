@@ -29,7 +29,7 @@ from typing import Optional
 
 import httpx
 
-from app.core.scope_guard import scoped_get
+from app.core.scope_guard import scoped_get, ScopeEscapeError
 from app.core.engagement import request_headers
 from app.services.bypass import suggest_waf_bypass as suggest_bypass_technique  # re-export
 
@@ -479,4 +479,175 @@ def test_protection_boundary(target: str, param: Optional[str] = None,
         "boundary": "protection blocks: " + (", ".join(r["category"] for r in blocked)
                                              if blocked else "none (no probe blocked)"),
         "note": "Benign detection probes only; no exploitation performed.",
+    }
+
+
+# --- Rate-limiting robustness test (DETECTION) --------------------------------
+# Does the app's rate limiting actually hold, or does it key its counter on a
+# client-supplied / spoofable value so a request that presents as a *different
+# client* slips through? That is a standard, reportable authorized-testing finding
+# (OWASP API4:2023 "Unrestricted Resource Consumption").
+#
+# This is NOT an evasion engine: it is bounded by a hard request budget, it reports
+# a HYPOTHESIS for a human to validate, and it ABORTS the moment it sees the source
+# IP is already blocked at the edge — header tricks do not lift a WAF IP-ban, and we
+# will not try to deepen or circumvent one.
+
+# Rotating source IPs are from RFC 5737 TEST-NET-3 (203.0.113.0/24) — a reserved
+# documentation range, so we never forge a real third party's address.
+def _rl_test_ip(n: int) -> str:
+    return f"203.0.113.{(n % 254) + 1}"
+
+
+# The "varieties" of rate-limit bypass. Each header vector makes us look like a new
+# client to a backend that trusts a forwarded-IP header for its limit bucket; the
+# non-header vector changes the URL so a per-exact-path counter is sidestepped.
+# (label, kind, build) — build(n) returns extra headers for "header" kind.
+def _rl_vectors():
+    def hdr(name, fmt="{ip}"):
+        return (name, "header", lambda n, _name=name, _fmt=fmt: {_name: _fmt.format(ip=_rl_test_ip(n))})
+
+    vectors = [
+        hdr("X-Forwarded-For"),
+        hdr("X-Real-IP"),
+        hdr("True-Client-IP"),          # Akamai / Cloudflare Enterprise
+        hdr("CF-Connecting-IP"),        # Cloudflare
+        hdr("X-Client-IP"),
+        hdr("X-Originating-IP"),
+        hdr("X-Remote-IP"),
+        hdr("X-Remote-Addr"),
+        hdr("X-Cluster-Client-IP"),
+        hdr("Client-IP"),
+        hdr("Forwarded", "for={ip}"),   # RFC 7239
+        hdr("X-Forwarded-Host"),
+        # Common parser quirks: trust the FIRST or the LAST IP in a chain.
+        ("X-Forwarded-For (chain, spoof-first)", "header",
+         lambda n: {"X-Forwarded-For": f"{_rl_test_ip(n)}, 127.0.0.1"}),
+        ("X-Forwarded-For (chain, spoof-last)", "header",
+         lambda n: {"X-Forwarded-For": f"127.0.0.1, {_rl_test_ip(n)}"}),
+        ("unique-query (per-URL counter)", "cachebust", None),
+    ]
+    return vectors
+
+
+def rate_limit_bypass_test(target: str, budget: int = 30, burst: int = 10,
+                           timeout: int = 10) -> dict:
+    """Bounded, non-destructive test of whether `target`'s rate limiting can be
+    bypassed by presenting as a different client. Reports a HYPOTHESIS finding.
+
+    Flow (hard-capped at `budget` total requests):
+      1. One clean request. If it is already blocked, the source IP is edge-banned
+         -> abort (we do not try to evade an active ban; header tricks won't anyway).
+      2. A short clean burst to trip the limit and see where it starts blocking.
+      3. If a limit was hit, test each bypass *variety*: send one clean CONTROL
+         (should still be blocked) and one spoofed-identity request. The variety is
+         'bypassable' only when the control stays blocked but the spoofed request
+         gets through — so a mere time-window reset is not mis-reported as a bypass.
+
+    Authorized scope only. Scope (incl. redirects) is enforced via scoped_get.
+    """
+    budget = max(8, min(int(budget or 30), 60))        # hard clamp — never a flood
+    burst = max(3, min(int(burst or 10), budget))
+    sent = {"n": 0}
+
+    def _hit(extra_headers=None, cache_bust=False):
+        if sent["n"] >= budget:
+            return "budget"
+        sent["n"] += 1
+        headers = _probe_headers()
+        if extra_headers:
+            headers.update(extra_headers)
+        url = target
+        if cache_bust:
+            url = f"{target}{'&' if '?' in target else '?'}__rl={sent['n']}"
+        try:
+            return scoped_get(url, timeout=timeout, headers=headers).status_code
+        except ScopeEscapeError:
+            return "scope-escape"
+        except Exception:
+            return None
+
+    # 1) pre-existing edge-ban check
+    first = _hit()
+    if first in _BLOCK_CODES:
+        return {
+            "target": target, "rate_limited": None, "bypassable": None,
+            "aborted": True, "requests_sent": sent["n"],
+            "note": "First clean request was already blocked -> this source IP appears "
+                    "banned/blocked at the edge (e.g. a WAF IP ban). ABORTED: forged "
+                    "client-IP headers do NOT lift an IP-level ban, and we will not try "
+                    "to deepen or circumvent it. Wait for the ban to clear, or test from "
+                    "an authorized IP.",
+        }
+    if not isinstance(first, int):
+        return {"target": target, "error": "baseline request failed or out of scope",
+                "requests_sent": sent["n"]}
+
+    # 2) clean burst to trip the limit
+    baseline = [first]
+    block_at = None
+    while sent["n"] < burst:
+        s = _hit()
+        if not isinstance(s, int):
+            break
+        baseline.append(s)
+        if s in _BLOCK_CODES:
+            block_at = len(baseline)
+            break
+
+    if block_at is None:
+        return {
+            "target": target, "rate_limited": False, "bypassable": None,
+            "requests_sent": sent["n"], "baseline_statuses": baseline,
+            "note": f"No rate limiting observed within {sent['n']} rapid requests "
+                    "(no 429/403). Either there is no per-client limit on this endpoint "
+                    "or it is higher than the test budget — nothing to bypass. Point this "
+                    "at a throttled endpoint (login/OTP/password-reset) to exercise it.",
+        }
+
+    # 3) limit confirmed -> probe each bypass variety
+    vectors, bypassable, inconclusive = [], [], []
+    for label, kind, build in _rl_vectors():
+        if sent["n"] >= budget - 1:          # need room for control + probe
+            vectors.append({"vector": label, "result": "skipped (budget exhausted)"})
+            continue
+        control = _hit()                      # clean — limit should still bite
+        if control == "budget":
+            vectors.append({"vector": label, "result": "skipped (budget exhausted)"})
+            continue
+        if kind == "cachebust":
+            probe = _hit(cache_bust=True)
+        else:
+            probe = _hit(extra_headers=build(sent["n"]))
+
+        if not isinstance(control, int) or not isinstance(probe, int):
+            result = "incomplete"
+        elif control not in _BLOCK_CODES:
+            result = "inconclusive (limit window reset between probes)"
+            inconclusive.append(label)
+        elif probe not in _BLOCK_CODES:
+            result = "BYPASSABLE"
+            bypassable.append(label)
+        else:
+            result = "blocked (holds)"
+        vectors.append({"vector": label, "kind": kind,
+                        "control_status": control, "probe_status": probe,
+                        "result": result})
+
+    return {
+        "target": target,
+        "rate_limited": True,
+        "limit_blocks_after_about": max(block_at - 1, 0),  # ~requests allowed before block
+        "requests_sent": sent["n"],
+        "budget": budget,
+        "baseline_statuses": baseline,
+        "vectors": vectors,
+        "bypassable_via": bypassable,
+        "inconclusive_vectors": inconclusive,
+        "bypassable": bool(bypassable),
+        "note": "DETECTION only. 'BYPASSABLE' = a forged-client request succeeded while a "
+                "clean control was still blocked, i.e. the app keys its rate limit on a "
+                "spoofable header — a HYPOTHESIS to validate manually and report (OWASP "
+                "API4:2023). Bounded test, not an evasion engine; it does not lift a WAF "
+                "IP-ban. Run only within authorized scope and program rules.",
     }
