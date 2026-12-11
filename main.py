@@ -32,6 +32,19 @@ from app.services.zap_adapter import ZapAdapter
 async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    # Idempotent enum top-up for pre-existing databases: create_all never ALTERs an
+    # existing type, so a DB created before CRITICAL was added would reject it. PG
+    # stores the enum *name* as the label (INFO/LOW/MEDIUM/HIGH/CRITICAL). Runs
+    # outside a transaction (AUTOCOMMIT, required for ADD VALUE); harmless on a fresh
+    # DB (value already present) and on any non-PostgreSQL backend.
+    try:
+        async with engine.connect() as conn:
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            await conn.exec_driver_sql(
+                "ALTER TYPE severity ADD VALUE IF NOT EXISTS 'CRITICAL'")
+    except Exception as _e:  # pragma: no cover - best-effort migration
+        import sys
+        print(f"[lifespan] severity enum top-up skipped: {_e}", file=sys.stderr)
     yield
     await engine.dispose()
 
@@ -496,7 +509,7 @@ async def run_nuclei(target: str, severity: str = "low,medium,high,critical",
         "low": Severity.LOW,
         "medium": Severity.MEDIUM,
         "high": Severity.HIGH,
-        "critical": Severity.HIGH,  # Severity enum has no CRITICAL; folded into HIGH
+        "critical": Severity.CRITICAL,
     }
     scan_id = str(uuid.uuid4())
     for f in findings:
@@ -701,7 +714,7 @@ async def scan_testssl(target: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=502, detail=findings[0]["error"])
 
     _TESTSSL_SEV = {"low": Severity.LOW, "medium": Severity.MEDIUM,
-                    "high": Severity.HIGH, "critical": Severity.HIGH, "warn": Severity.INFO}
+                    "high": Severity.HIGH, "critical": Severity.CRITICAL, "warn": Severity.INFO}
     scan_id = str(uuid.uuid4())
     saved = 0
     for f in findings:
@@ -737,7 +750,8 @@ def _get_chain_planner() -> ChainPlanner:
 
 
 # Highest-risk findings first so the (token-limited) LLM prompt stays focused.
-_SEVERITY_RANK = {Severity.HIGH: 0, Severity.MEDIUM: 1, Severity.LOW: 2, Severity.INFO: 3}
+_SEVERITY_RANK = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
+                  Severity.LOW: 3, Severity.INFO: 4}
 
 
 @app.post("/chains/generate")

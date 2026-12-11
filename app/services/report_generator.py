@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 
-SEV_ORDER = ["High", "Medium", "Low", "Informational"]
+SEV_ORDER = ["Critical", "High", "Medium", "Low", "Informational"]
 
 
 def build_report_data(target: str, findings: list, chains: list,
@@ -148,7 +148,8 @@ def render_markdown(data: dict) -> str:
     return "\n".join(out)
 
 
-_SARIF_LEVEL = {"High": "error", "Medium": "warning", "Low": "note", "Informational": "note"}
+_SARIF_LEVEL = {"Critical": "error", "High": "error", "Medium": "warning",
+                "Low": "note", "Informational": "note"}
 
 
 def render_sarif(data: dict) -> dict:

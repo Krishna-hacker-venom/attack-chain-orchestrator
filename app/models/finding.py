@@ -31,6 +31,7 @@ class Severity(str, enum.Enum):
     LOW = "Low"
     MEDIUM = "Medium"
     HIGH = "High"
+    CRITICAL = "Critical"
 
 
 class CandidateFinding(Base):
