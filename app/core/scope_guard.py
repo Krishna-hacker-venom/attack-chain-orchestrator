@@ -35,6 +35,12 @@ class ScopeGuard:
                 # IP nahi hai, to hostname treat karo (case-insensitive)
                 self.allowed_hostnames.add(host.lower())
 
+    def reload(self, allowed_targets: List[str]):
+        """Rebuild the allow-list IN PLACE (same object), so every adapter/router that
+        captured this ScopeGuard at startup immediately sees the new scope — no restart.
+        Used by POST /engagement/configure. Empty list -> unrestricted (see __init__)."""
+        self.__init__(allowed_targets or [])
+
     def _extract_host(self, target: str) -> str:
         """URL, host:port, ya bare host/IP se sirf hostname nikaalo."""
         if "://" in target:

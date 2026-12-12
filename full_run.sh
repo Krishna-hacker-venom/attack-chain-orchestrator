@@ -2,13 +2,20 @@
 # ===========================================================================
 # full_run.sh — run the WHOLE tool end-to-end against the configured target.
 #
-#   ./full_run.sh                         # target from .env (ENGAGEMENT_TARGET)
-#   ./full_run.sh http://localhost:3000   # explicit target
-#   ./full_run.sh http://localhost:3000 300   # + ZAP wait seconds (default 240)
+#   ./full_run.sh                              # target from .env, full scan
+#   ./full_run.sh https://app.target.com       # explicit target -> auto-scoped to this run
+#   ./full_run.sh https://app.target.com passive   # passive (non-intrusive) scan
+#   ./full_run.sh https://app.target.com active 600  # active scan, wait up to 600s for ZAP
+#   (2nd/3rd args: a scan type [passive|active|full] and/or a ZAP wait in seconds, any order)
+#
+# Passing an explicit target SCOPES this run to it (via POST /engagement/configure),
+# so full_run.sh works on ANY target you point it at. Typing the target is the
+# authorization decision — ONLY run against hosts you are authorized to test. With no
+# arg, the .env scope/target is used as-is.
 #
 # Phases:  (re)start API -> recon -> mapping -> active scan -> VALIDATE ->
 #          grounded attack-chain -> report.  Tools that aren't installed are
-#          skipped cleanly. Only touches the in-scope target (ENGAGEMENT_SCOPE).
+#          skipped cleanly.
 # ===========================================================================
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -19,7 +26,24 @@ ok(){ echo -e "  ${GREEN}✓${NC} $*"; }
 skip(){ echo -e "  ${YEL}•${NC} $*"; }
 bad(){ echo -e "  ${RED}✗${NC} $*"; }
 
-ZAP_WAIT="${2:-240}"
+# --- args: $1=target, then (in any order) a scan TYPE and/or a WAIT in seconds ---
+#   scan type:  passive | active | full   (default full)
+#     passive = recon + ZAP spider/passive scan only (non-intrusive); no active scan, no sqlmap
+#     active  = recon + ZAP active scan + sqlmap (intrusive)
+#     full    = everything (default)
+#   wait: max seconds to wait for ZAP to COMPLETE (default 1800 = 30 min). A real active
+#         scan takes many minutes — too small a wait = premature, PARTIAL report.
+#   Also honoured as env vars: SCAN_TYPE=passive ZAP_WAIT=600 ./full_run.sh <target>
+SCAN_TYPE="${SCAN_TYPE:-full}"
+ZAP_WAIT="${ZAP_WAIT:-1800}"
+for a in "${2:-}" "${3:-}"; do
+  case "$a" in
+    passive|active|full) SCAN_TYPE="$a" ;;
+    ''|*[!0-9]*)         : ;;          # empty / non-numeric → ignore
+    *)                   ZAP_WAIT="$a" ;;  # numeric → wait seconds
+  esac
+done
+case "$SCAN_TYPE" in passive) ZAP_ACTIVE=false ;; *) ZAP_ACTIVE=true ;; esac
 
 # --- 1) (re)start the API with the current code ---------------------------
 hdr "1. START API (fresh code)"
@@ -27,12 +51,28 @@ hdr "1. START API (fresh code)"
 if ! curl -s -m5 "$B/health" >/dev/null; then bad "API didn't start — see /tmp/full_run_runsh.log"; exit 1; fi
 TARGET="${1:-$(curl -s "$B/health" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("engagement",{}).get("default_target",""))' 2>/dev/null)}"
 TARGET="${TARGET:-http://localhost:3000}"
+THOST=$(printf '%s' "$TARGET" | sed -E 's#^[a-z]+://##; s#/.*##; s#:.*##')
+
+# If YOU passed an explicit target, scope THIS run to it — so `full_run.sh <target>`
+# works on any target you point it at. Typing the target is the authorization decision
+# (same operator-trust model as nmap/ZAP): only run against hosts you are AUTHORIZED to
+# test. With no arg, the .env scope/target is used as-is.
+if [ -n "${1:-}" ]; then
+  if curl -s -m10 -X POST "$B/engagement/configure" -H 'Content-Type: application/json' \
+       -d "{\"scope\":\"$THOST\",\"target\":\"$TARGET\"}" >/dev/null 2>&1; then
+    ok "scoped this run to $THOST  (authorized targets only)"
+  else
+    skip "could not auto-scope $THOST — add it to ENGAGEMENT_SCOPE in .env, or set scope in /ui"
+  fi
+fi
+
 PROFILE=$(curl -s "$B/health" | python3 -c 'import sys,json
 d=json.load(sys.stdin)
 e=d.get("engagement",{})
 print("scope=%s rps=%s mode=%s safe=%s" % (e.get("scope"), e.get("rps_cap"), d.get("scan_mode"), d.get("safe_mode")))' 2>/dev/null)
 ok "API up · target: $TARGET"
 ok "profile: $PROFILE"
+ok "scan type: $SCAN_TYPE  (ZAP active scan: $ZAP_ACTIVE · max wait: ${ZAP_WAIT}s)"
 
 # helper: POST and show HTTP status + a short note; never abort the run
 post(){ # $1 label  $2 url
@@ -44,9 +84,8 @@ post(){ # $1 label  $2 url
 
 # --- 2) Recon -------------------------------------------------------------
 hdr "2. RECON  (fingerprint · ports · asset map)"
-# Derive the host + sensible ports from $TARGET (NOT a hardcoded localhost) so recon
-# stays inside the configured scope for any target, local lab or remote.
-THOST=$(printf '%s' "$TARGET" | sed -E 's#^[a-z]+://##; s#/.*##; s#:.*##')
+# Pick sensible ports for the target host (THOST derived in step 1 from $TARGET, so
+# recon scans the real target — never a hardcoded localhost).
 case "$THOST" in
   localhost|127.0.0.1) NPORTS="3000,8080,8090" ;;   # local lab (Juice Shop / ZAP)
   *)                   NPORTS="80,443,8080,8443" ;;  # typical web target
@@ -55,25 +94,47 @@ post "whatweb fingerprint" "$B/scan/whatweb?target=$TARGET" 60
 post "nmap port scan"      "$B/scan/nmap?target=$THOST&ports=$NPORTS" 120
 post "attack-surface map"  "$B/attack-surfaces?target=$TARGET&ports=$NPORTS" 120
 
-# --- 3) Active web scan ---------------------------------------------------
-hdr "3. ACTIVE SCAN  (ZAP full · sqlmap detection)"
-ZID=$(curl -s -m20 -X POST "$B/scan/zap/full?target=$TARGET" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("scan_id",""))' 2>/dev/null)
+# --- 3) Web scan (ZAP) ----------------------------------------------------
+if [ "$SCAN_TYPE" = "passive" ]; then
+  hdr "3. PASSIVE SCAN  (ZAP spider + passive analysis · no active/intrusive tests)"
+else
+  hdr "3. ACTIVE SCAN  (ZAP spider + active scan · sqlmap detection)"
+fi
+ZID=$(curl -s -m20 -X POST "$B/scan/zap/full?target=$TARGET&active=$ZAP_ACTIVE" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("scan_id",""))' 2>/dev/null)
 if [ -n "$ZID" ]; then
-  ok "ZAP scan started ($ZID) — polling up to ${ZAP_WAIT}s"
-  for i in $(seq 1 "$ZAP_WAIT"); do
-    st=$(curl -s "$B/scan/zap/$ZID" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status",""))' 2>/dev/null)
-    [ "$st" = "completed" ] && { ok "ZAP completed"; break; }
-    [ "$st" = "failed" ] && { bad "ZAP failed"; break; }
-    sleep 1
-    [ "$i" = "$ZAP_WAIT" ] && skip "ZAP still running — continuing (findings will keep filling)"
+  ok "ZAP scan started ($ZID) — waiting up to ${ZAP_WAIT}s for COMPLETION (live progress below)"
+  last=""; zdone=""
+  for ((t=0; t<ZAP_WAIT; t+=5)); do
+    line=$(curl -s -m10 "$B/scan/zap/$ZID" | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+lbl={"starting":"starting","spider":"spider (crawl)","active_scan":"active scan","analyzing":"analysing findings","completed":"completed","running":"running"}
+ph=lbl.get(d.get("phase",""), d.get("phase",""))
+pct=(int(d.get("percent",0) or 0)//5)*5
+u=d.get("urls_found")
+ux=(" · %s URLs found" % u) if u else ""
+print("%s::%s %s%%%s" % (d.get("status",""), ph, pct, ux))' 2>/dev/null)
+    st="${line%%::*}"; prog="${line#*::}"
+    if [ -n "$prog" ] && [ "$prog" != "$last" ]; then echo -e "    ${CYN}⟳${NC} $prog"; last="$prog"; fi
+    [ "$st" = "completed" ] && { ok "ZAP completed — full scan finished"; zdone=1; break; }
+    [ "$st" = "failed" ]    && { bad "ZAP failed: $(curl -s "$B/scan/zap/$ZID" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("error",""))' 2>/dev/null)"; zdone=1; break; }
+    sleep 5
   done
-else bad "ZAP did not start (daemon up on :8090?)"; fi
-# sqlmap on a known Juice Shop parameterized endpoint (detection only)
-case "$TARGET" in
-  *localhost:3000*|*127.0.0.1:3000*) SQLU="$TARGET/rest/products/search?q=test" ;;
-  *) SQLU="" ;;
-esac
-[ -n "$SQLU" ] && post "sqlmap detection" "$B/scan/sqlmap?target=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$SQLU")" 180 || skip "sqlmap — no known injectable URL for this target"
+  if [ -z "$zdone" ]; then
+    skip "ZAP did NOT finish within ${ZAP_WAIT}s — report will be PARTIAL / may be a false picture."
+    skip "   Re-run with a longer wait, e.g.:  ./full_run.sh $TARGET $SCAN_TYPE $((ZAP_WAIT*2))"
+  fi
+else bad "ZAP did not start (daemon up on :8090? check /tmp/full_run_runsh.log)"; fi
+
+# sqlmap (intrusive, detection-only) — active/full scan types only
+if [ "$SCAN_TYPE" = "passive" ]; then
+  skip "sqlmap — skipped (passive scan type)"
+else
+  case "$TARGET" in
+    *localhost:3000*|*127.0.0.1:3000*) SQLU="$TARGET/rest/products/search?q=test" ;;
+    *) SQLU="" ;;
+  esac
+  [ -n "$SQLU" ] && post "sqlmap detection" "$B/scan/sqlmap?target=$(python3 -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1],safe=''))" "$SQLU")" 180 || skip "sqlmap — no known injectable URL for this target"
+fi
 
 # tools not installed here
 skip "nuclei / nikto / katana / xsstrike / testssl / wafw00f — not installed (skipped)"

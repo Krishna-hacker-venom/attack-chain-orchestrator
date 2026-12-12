@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .env
+.env.bak
+*.bak
 *.log
 server.log
 zap.log

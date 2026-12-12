@@ -84,6 +84,73 @@ function Graph({ chainId }) {
   return <div id="cy" ref={ref}></div>;
 }
 
+// In-tool "new target" template: set the engagement (name/scope/target/rps/headers/
+// mode) from the browser. POSTs /engagement/configure, which persists to .env AND
+// applies live (no restart). The auth header is write-only — never prefilled/echoed.
+function TargetSetup({ onSaved }) {
+  const [p, setP] = useState(null);
+  const [f, setF] = useState({});
+  const [msg, setMsg] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const fld = { background:"#0c1120", color:"var(--txt)", border:"1px solid var(--line)",
+                borderRadius:8, padding:"8px 10px", width:"100%", minWidth:0 };
+  useEffect(() => {
+    api("/engagement").then(d => {
+      const e = d.engagement || {};
+      setP(d);
+      setF({ name:e.name||"", scope:(typeof d.scope==="string")?"":(d.scope||[]).join(","),
+             target:e.default_target||"", rps:e.rps_cap??0, header:e.header||"", auth:"",
+             scan_mode:d.scan_mode||"safe", safe_mode:!!d.safe_mode });
+    }).catch(e=>setMsg("load failed: "+e));
+  }, []);
+  const up = (k,v) => setF(s => ({...s, [k]:v}));
+  const save = () => {
+    setSaving(true); setMsg(null);
+    const body = { name:f.name, scope:f.scope, target:f.target, rps:Number(f.rps)||0,
+                   header:f.header, scan_mode:f.scan_mode, safe_mode:!!f.safe_mode };
+    if (f.auth) body.auth = f.auth;   // only send if typed; blank = keep current
+    fetch("/engagement/configure", { method:"POST",
+        headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) })
+      .then(r => r.ok ? r.json() : r.json().then(e=>Promise.reject(e.detail||r.status)))
+      .then(d => { setMsg("Saved ✓ applied live (no restart)"
+                   + (d.scope_unrestricted ? " — scope: UNRESTRICTED" : ""));
+                   onSaved && onSaved(d); })
+      .catch(e => setMsg("save failed: " + JSON.stringify(e)))
+      .finally(()=>setSaving(false));
+  };
+  if (!p) return <div className="panel" style={{margin:"0 14px"}}><div className="muted">loading engagement…</div></div>;
+  const L = (t) => <div className="muted" style={{fontSize:11, margin:"0 0 3px"}}>{t}</div>;
+  return (
+    <div className="panel" style={{margin:"0 14px"}}>
+      <h2>Target Setup — configure the engagement (applies live)</h2>
+      <div style={{display:"grid", gridTemplateColumns:"1fr 1fr", gap:10}}>
+        <div>{L("Name (label)")}<input style={fld} value={f.name} onChange={e=>up("name",e.target.value)} placeholder="Acme bug bounty" /></div>
+        <div>{L("Primary target URL")}<input style={fld} value={f.target} onChange={e=>up("target",e.target.value)} placeholder="https://app.target.com" /></div>
+        <div style={{gridColumn:"1 / span 2"}}>{L("Scope — comma-separated hosts/CIDRs (blank = UNRESTRICTED)")}<input style={fld} value={f.scope} onChange={e=>up("scope",e.target.value)} placeholder="app.target.com,api.target.com" /></div>
+        <div>{L("Rate cap (req/s · 0 = uncapped)")}<input style={fld} value={f.rps} onChange={e=>up("rps",e.target.value)} placeholder="5" /></div>
+        <div>{L("Scan mode")}<select style={{...fld, appearance:"auto"}} value={f.scan_mode} onChange={e=>up("scan_mode",e.target.value)}>
+          <option value="safe">safe (passive + detection)</option>
+          <option value="waf">waf (+ WAF tests)</option>
+          <option value="active">active (full)</option>
+        </select></div>
+        <div>{L("Identification header")}<input style={fld} value={f.header} onChange={e=>up("header",e.target.value)} placeholder="X-HackerOne: handle" /></div>
+        <div>{L("Auth header (write-only; blank = keep)")}<input style={fld} type="password" value={f.auth} onChange={e=>up("auth",e.target.value)} placeholder="Cookie: session=…" /></div>
+      </div>
+      <div style={{display:"flex", alignItems:"center", gap:14, marginTop:12}}>
+        <label style={{display:"flex", alignItems:"center", gap:6, fontSize:13}}>
+          <input type="checkbox" checked={f.safe_mode} onChange={e=>up("safe_mode",e.target.checked)} />
+          SAFE_MODE (block active scanners)
+        </label>
+        {f.scan_mode==="active" && f.safe_mode && <span className="muted" style={{fontSize:11}}>active mode is set but SAFE_MODE is on → active scanners stay blocked</span>}
+        {!f.safe_mode && <span style={{color:"#ffb3b3", fontSize:11}}>active scanning ENABLED — only scan what you are authorized to</span>}
+        <div style={{flex:1}} />
+        <button onClick={save} disabled={saving}>{saving ? "Saving…" : "Save target"}</button>
+      </div>
+      {msg && <div style={{marginTop:8, fontSize:12}} className={msg.startsWith("Saved")?"":"err"}>{msg}</div>}
+    </div>
+  );
+}
+
 function App() {
   // Target is NOT hard-coded. It is resolved from the backend engagement config
   // (ENGAGEMENT_TARGET, else derived from ENGAGEMENT_SCOPE) on first load, so the
@@ -95,6 +162,7 @@ function App() {
   const [err, setErr] = useState(null);
   const [agentRun, setAgentRun] = useState(null);
   const [orchestrating, setOrchestrating] = useState(false);
+  const [showSetup, setShowSetup] = useState(false);
 
   const load = useCallback((tgt) => {
     // tgt may be a string (explicit) or a click event (from the Load button) — only
@@ -129,6 +197,7 @@ function App() {
         <h1>⚔️ Attack Chain Orchestrator</h1>
         <span className="sub">findings · chains · graph · report</span>
         <div style={{flex:1}} />
+        <button className="ghost" onClick={()=>setShowSetup(s=>!s)}>⚙ Target setup</button>
         <input type="text" value={target} onChange={e=>setTarget(e.target.value)} placeholder="target URL" />
         <button onClick={load}>Load</button>
         <button onClick={runOrchestrate} disabled={orchestrating} style={{background:"#8a4bff"}}>
@@ -140,6 +209,11 @@ function App() {
            href={`/report?target=${encodeURIComponent(target)}&format=sarif`} target="_blank">SARIF ↗</a>
       </header>
       {err && <div className="err" style={{padding:"6px 20px"}}>{err}</div>}
+      {showSetup && <TargetSetup onSaved={(d)=>{
+        const dt = d.engagement && d.engagement.default_target;
+        if (dt) setTarget(dt);
+        load(dt || "");
+      }} />}
       {agentRun && (
         <div className="panel" style={{margin:"0 14px 0 14px"}}>
           <h2>Multi-Agent Run — chain {agentRun.chain_id ? agentRun.chain_id.slice(0,8) : "n/a"}</h2>

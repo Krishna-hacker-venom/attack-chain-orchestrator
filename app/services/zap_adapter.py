@@ -22,14 +22,17 @@ class ZapAdapter:
         # Agar future mein api key enable karo to .env mein ZAP_API_KEY daal dena
         self.api_key = os.getenv("ZAP_API_KEY", "")
 
-    def _get(self, endpoint: str, params: Dict[str, Any] = None) -> Dict[str, Any]:
-        """Internal helper: ZAP ke JSON API ko GET request bhejta hai."""
+    def _get(self, endpoint: str, params: Dict[str, Any] = None,
+             timeout: int = 30) -> Dict[str, Any]:
+        """Internal helper: ZAP ke JSON API ko GET request bhejta hai.
+        `timeout` is per-call — status polls are quick (30s), but fetching a big scan's
+        alerts needs much longer, so get_alerts() passes a larger value."""
         params = params or {}
         if self.api_key:
             params["apikey"] = self.api_key
 
         url = f"{self.base_url}/JSON/{endpoint}/"
-        resp = requests.get(url, params=params, timeout=30)
+        resp = requests.get(url, params=params, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
 
@@ -78,24 +81,37 @@ class ZapAdapter:
             elapsed += poll_interval
         raise TimeoutError(f"Active scan {scan_id} {timeout}s mein complete nahi hua.")
 
-    def get_alerts(self, target_url: str) -> List[Dict[str, Any]]:
-        """Target ke liye ZAP ke raw alerts (findings) nikalta hai."""
-        result = self._get("core/view/alerts", {"baseurl": target_url})
-        return result.get("alerts", [])
+    def get_alerts(self, target_url: str, page: int = 500,
+                   timeout: int = 180, retries: int = 3) -> List[Dict[str, Any]]:
+        """Fetch ZAP's raw alerts (findings) for the target, PAGED so a big scan's result
+        set never times out in one giant response (the bug that discarded completed scans).
+        Retries transient read-timeouts because ZAP is still busy right after a scan."""
+        alerts: List[Dict[str, Any]] = []
+        start = 0
+        while True:
+            last_err = None
+            for attempt in range(retries):
+                try:
+                    result = self._get("core/view/alerts",
+                                       {"baseurl": target_url, "start": start, "count": page},
+                                       timeout=timeout)
+                    break
+                except (requests.exceptions.ReadTimeout,
+                        requests.exceptions.ConnectionError) as e:
+                    last_err = e
+                    time.sleep(2 * (attempt + 1))  # brief backoff; ZAP may still be loading
+            else:
+                raise TimeoutError(
+                    f"ZAP core/view/alerts {retries}x timed out after the scan completed "
+                    f"(start={start}). Alerts are too large/slow to fetch: {last_err}")
+            batch = result.get("alerts", [])
+            alerts.extend(batch)
+            if len(batch) < page:   # last page
+                break
+            start += page
+        return alerts
 
-    def run_full_scan(self, target_url: str) -> List[Dict[str, Any]]:
-        spider_id = self.start_spider(target_url)
-        urls_found = self.wait_for_spider(spider_id)
-        print(f"Spider ne {urls_found} URLs discover kiye.")
-
-        ascan_id = self.start_active_scan(target_url)
-        self.wait_for_active_scan(ascan_id, timeout=3600)   # 1200 -> 3600 (1 hour)
-
-        raw_alerts = self.get_alerts(target_url)
-        ...
-
-
-        # Normalize: sirf wahi fields rakho jo aage chain planner ko chahiye
+    def _normalize(self, raw_alerts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         findings = []
         for alert in raw_alerts:
             findings.append({
@@ -111,6 +127,63 @@ class ZapAdapter:
                 "evidence": alert.get("evidence"),
             })
         return findings
+
+    def run_scan(self, target_url: str, on_progress=None, active: bool = True,
+                 spider_timeout: int = 600, ascan_timeout: int = 3600,
+                 poll_interval: int = 3) -> List[Dict[str, Any]]:
+        """Full scan with LIVE progress. `on_progress(phase, percent, extra)` is called
+        as the spider and active scan advance (phase: 'spider' | 'active_scan' |
+        'analyzing'; percent 0-100). `active=False` runs the spider + ZAP passive scan
+        ONLY (no intrusive active scan) — the 'passive' scan type. Returns findings."""
+        def report(phase, pct, **extra):
+            if on_progress:
+                try:
+                    on_progress(phase, int(pct), extra)
+                except Exception:
+                    pass
+
+        # --- Spider (always; gives ZAP traffic to passively analyse) ---
+        report("spider", 0)
+        spider_id = self.start_spider(target_url)
+        elapsed = 0; last = -1
+        while elapsed < spider_timeout:
+            pct = int(self._get("spider/view/status", {"scanId": spider_id})["status"])
+            if pct != last:
+                report("spider", pct); last = pct
+            if pct >= 100:
+                break
+            time.sleep(poll_interval); elapsed += poll_interval
+        else:
+            raise TimeoutError(f"Spider {spider_id} {spider_timeout}s mein complete nahi hua.")
+        urls_found = len(self._get("spider/view/results", {"scanId": spider_id}).get("results", []))
+        if urls_found == 0:
+            raise RuntimeError(
+                "Spider ne 0 URLs discover kiye — target unreachable (EC2 se), galat "
+                "http/https scheme, ya DNS resolve na hona ho sakta hai. Pehle curl karke verify karo.")
+        report("spider", 100, urls=urls_found)
+
+        # --- Active scan (only for active/full scan types) ---
+        if active:
+            report("active_scan", 0)
+            ascan_id = self.start_active_scan(target_url)
+            elapsed = 0; last = -1
+            while elapsed < ascan_timeout:
+                pct = int(self._get("ascan/view/status", {"scanId": ascan_id})["status"])
+                if pct != last:
+                    report("active_scan", pct); last = pct
+                if pct >= 100:
+                    break
+                time.sleep(poll_interval); elapsed += poll_interval
+            else:
+                raise TimeoutError(f"Active scan {ascan_id} {ascan_timeout}s mein complete nahi hua.")
+            report("active_scan", 100)
+
+        report("analyzing", 100)
+        return self._normalize(self.get_alerts(target_url))
+
+    def run_full_scan(self, target_url: str) -> List[Dict[str, Any]]:
+        """Back-compat wrapper: spider + active scan, no progress callback."""
+        return self.run_scan(target_url, active=True)
 
 
 if __name__ == "__main__":

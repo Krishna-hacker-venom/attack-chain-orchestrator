@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     #   ENGAGEMENT_SCOPE=app.aikido.dev
     #   ENGAGEMENT_RPS=5
     #   ENGAGEMENT_HEADER=X-Intigriti: your-username
+    # Short human label for the current engagement/target (shown in /health; purely
+    # descriptive). Set by ./new-target.sh. Optional.
+    engagement_name: str = ""
     engagement_scope: str = ""
     # Primary target URL the dashboard (/ui) and engage flow default to. OPTIONAL —
     # if blank it is derived from the first ENGAGEMENT_SCOPE entry (bare host ->

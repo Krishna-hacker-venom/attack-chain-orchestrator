@@ -215,7 +215,10 @@ async def run_nmap_and_generate_chain(target: str, ports: str = "22,80,443,8080"
 # ─────────────────────────────────────────────
 
 @app.post("/scan/zap/full")
-async def trigger_zap_scan(target: str, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+async def trigger_zap_scan(target: str, background_tasks: BackgroundTasks,
+                           active: bool = True, db: AsyncSession = Depends(get_db)):
+    """Start a ZAP scan. active=True (default) = spider + active scan (active/full scan
+    types); active=False = spider + ZAP passive scan only (the 'passive' scan type)."""
     scope_guard.validate_or_raise(target)
 
     if not scan_window.check_scan_window():
@@ -235,10 +238,13 @@ async def trigger_zap_scan(target: str, background_tasks: BackgroundTasks, db: A
     await db.commit()
 
     scan_id = str(uuid.uuid4())
-    scan_status_store[scan_id] = {"status": "running", "target": target}
+    scan_status_store[scan_id] = {"status": "running", "target": target,
+                                  "phase": "starting", "percent": 0,
+                                  "active": bool(active)}
 
-    background_tasks.add_task(run_zap_scan_pipeline, scan_id, target)
-    return {"scan_id": scan_id, "status": "started", "target": target}
+    background_tasks.add_task(run_zap_scan_pipeline, scan_id, target, bool(active))
+    return {"scan_id": scan_id, "status": "started", "target": target,
+            "active": bool(active)}
 
 
 @app.get("/scan/zap/{scan_id}")
@@ -249,11 +255,22 @@ async def get_zap_scan_status(scan_id: str):
     return result
 
 
-async def run_zap_scan_pipeline(scan_id: str, target: str):
+async def run_zap_scan_pipeline(scan_id: str, target: str, active: bool = True):
     try:
+        # Live progress: the worker thread calls on_progress as the spider/active scan
+        # advance; we mirror it into scan_status_store so GET /scan/zap/{id} (and the
+        # dashboard / full_run.sh) can show a real completion status instead of a binary
+        # running/completed. (dict assignment is atomic under the GIL.)
+        def on_progress(phase, percent, extra):
+            cur = scan_status_store.get(scan_id, {})
+            cur.update({"status": "running", "phase": phase, "percent": percent,
+                        "target": target, "active": active})
+            if extra.get("urls") is not None:
+                cur["urls_found"] = extra["urls"]
+            scan_status_store[scan_id] = cur
+
         # ZapAdapter sync hai, FastAPI BackgroundTasks ise threadpool mein chalata hai
-        # raw = zap_adapter.run_full_scan(target)
-        raw = await asyncio.to_thread(zap_adapter.run_full_scan, target)
+        raw = await asyncio.to_thread(zap_adapter.run_scan, target, on_progress, active)
         print(f"[{scan_id}] Total findings: {len(raw)}")
 
         result = correlate_and_filter(raw)
@@ -1879,6 +1896,92 @@ async def firewall_parser_differential(target: str, param: Optional[str] = None,
                                   or "no rule-logic gap found")[:500]))
     await db.commit()
     return result
+
+
+# --- In-tool engagement configuration (the "new target" template, served) --------
+# Set the target/scope/mode from the running tool (dashboard or API) instead of the
+# new-target.sh shell script. Writes .env (persist) AND applies in memory so it takes
+# effect immediately: settings are read live everywhere, and scope_guard is reloaded
+# in place (every adapter holds the same reference), so no restart is needed.
+class EngagementConfigIn(BaseModel):
+    name: Optional[str] = None            # label (shown in /health)
+    scope: Optional[str] = None           # comma-sep hosts/CIDRs; "" = unrestricted
+    target: Optional[str] = None          # primary target URL
+    rps: Optional[int] = None             # rate cap req/s (0 = uncapped)
+    header: Optional[str] = None          # identification header "Name: value"
+    auth: Optional[str] = None            # auth header (secret; never echoed back)
+    scan_mode: Optional[str] = None       # safe | waf | active
+    safe_mode: Optional[bool] = None
+    sast_roots: Optional[str] = None
+
+
+def _engagement_profile() -> dict:
+    """Current engagement snapshot for responses (never leaks the auth value)."""
+    from app.core.engagement import describe
+    return {"engagement": describe(), "scope": TEST_SCOPE or "*",
+            "scope_unrestricted": scope_guard.unrestricted,
+            "scan_mode": _scan_mode(), "safe_mode": settings.safe_mode}
+
+
+@app.get("/engagement")
+async def get_engagement():
+    """The active engagement profile (same data /health carries, on its own route)."""
+    return _engagement_profile()
+
+
+@app.post("/engagement/configure")
+async def configure_engagement(cfg: EngagementConfigIn, db: AsyncSession = Depends(get_db)):
+    """Set the engagement target/scope/mode from inside the tool. Only the fields you
+    send are changed (omit a field to leave it as-is; send "" to clear one). Persists
+    to .env AND applies live — no restart. Only scan what you are authorized to."""
+    changes: dict = {}
+
+    def apply(env_key: str, attr: str, env_val: str, mem_val):
+        changes[env_key] = env_val
+        setattr(settings, attr, mem_val)
+
+    if cfg.name is not None:
+        apply("ENGAGEMENT_NAME", "engagement_name", cfg.name, cfg.name)
+    if cfg.target is not None:
+        apply("ENGAGEMENT_TARGET", "engagement_target", cfg.target, cfg.target)
+    if cfg.rps is not None:
+        apply("ENGAGEMENT_RPS", "engagement_rps", str(int(cfg.rps)), int(cfg.rps))
+    if cfg.header is not None:
+        apply("ENGAGEMENT_HEADER", "engagement_header", cfg.header, cfg.header)
+    if cfg.auth is not None:
+        apply("ENGAGEMENT_AUTH", "engagement_auth", cfg.auth, cfg.auth)
+    if cfg.sast_roots is not None:
+        apply("SAST_ALLOWED_ROOTS", "sast_allowed_roots", cfg.sast_roots, cfg.sast_roots)
+    if cfg.scan_mode is not None:
+        m = cfg.scan_mode.strip().lower()
+        if m not in ("safe", "waf", "active"):
+            raise HTTPException(status_code=422, detail="scan_mode must be safe|waf|active")
+        apply("SCAN_MODE", "scan_mode", m, m)
+    if cfg.safe_mode is not None:
+        apply("SAFE_MODE", "safe_mode", "true" if cfg.safe_mode else "false", bool(cfg.safe_mode))
+    if cfg.scope is not None:
+        new_targets = [s.strip() for s in cfg.scope.split(",") if s.strip()]
+        apply("ENGAGEMENT_SCOPE", "engagement_scope", cfg.scope, cfg.scope)
+        scope_guard.reload(new_targets)      # rebuild in place -> live for every adapter
+        TEST_SCOPE[:] = new_targets           # keep /health's view in sync
+
+    if not changes:
+        raise HTTPException(status_code=400, detail="no engagement fields supplied")
+
+    # Persist to .env next to this file (so it survives a restart too).
+    env_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")
+    from app.core.env_writer import upsert_env
+    written = await asyncio.to_thread(upsert_env, env_path, changes)
+
+    db.add(AuditLog(event_type="CONFIGURE", target=settings.engagement_target or "-",
+                    tool_name="engagement", result="ALLOWED",
+                    reason="set " + ",".join(sorted(changes.keys()))))
+    await db.commit()
+
+    prof = _engagement_profile()
+    prof.update({"updated": sorted(changes.keys()), "persisted_to_env": written,
+                 "restart_required": False})
+    return prof
 
 
 # --- DB-backed projects / scope / authorization (spec Module 1) ---

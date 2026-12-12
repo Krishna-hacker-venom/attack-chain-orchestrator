@@ -1,51 +1,131 @@
 # AI Attack Chain Orchestrator
 
-An automated pentesting pipeline that scans a target with OWASP ZAP, correlates and deduplicates findings, and uses an LLM (Groq) to generate a suggested attack chain.
+> An **AI-assisted penetration-testing pipeline**. You point it at an **authorized** target;
+> it runs real security tools (OWASP ZAP, nmap, nuclei, …), de-duplicates and correlates the
+> findings, grounds them in **real CVEs** (looked up live, never invented), and uses an LLM to
+> propose a step-by-step **attack chain** — where every result is a **HYPOTHESIS for a human to
+> validate**, not an auto-exploit.
 
-## Status: WORKING END-TO-END ✅
-Verified: ZAP scan → dedup → DB save → Groq AI chain generation, all successful.
+**Status:** working end-to-end ✅ — scan → dedup → correlation → grounded AI chain → report.
 
-## Architecture
-- **FastAPI** backend (`main.py`) — orchestrates the pipeline via REST endpoints
-- **OWASP ZAP** (port 8090) — spider + active scan engine
-- **PostgreSQL** — stores candidate findings
-- **Groq API** (`openai/gpt-oss-20b`) — generates attack chain suggestions from findings
-- **Target**: configurable per engagement (`ENGAGEMENT_SCOPE` / `ENGAGEMENT_TARGET`); OWASP Juice Shop on `localhost:3000` is the bundled authorized lab target
+---
 
-## Quick start (new user)
-```bash
-./setup.sh          # creates .env from the template + AUTO-GENERATES SECRET_KEY + installs deps
-# then add ONE API key to .env:
-#   LLM_API_KEY=sk-...        (or GROQ_API_KEY=gsk_...)
-# and set your target/mode:   ENGAGEMENT_SCOPE=... , ENGAGEMENT_TARGET=... , SCAN_MODE=...
-./run.sh            # starts the API (http://127.0.0.1:8000), dashboard at /ui/
+## 1. What it is (tool information)
+
+A FastAPI service + build-free web dashboard that turns a noisy pile of scanner output into a
+small, evidence-backed, validated picture of how a target could actually be attacked.
+
+**Key features**
+- **Real scanners, one API** — OWASP ZAP (spider + active), nmap/NSE, nuclei, nikto, sqlmap
+  (detection), XSStrike, testssl.sh, katana, masscan, whatweb, schemathesis, plus a SAST tier
+  (semgrep/CodeQL) for local source code.
+- **Operator-trust model** — runs against **any target you point it at** by default; scope is
+  *optional* confinement for bug-bounty discipline (§ Engagement Profile). You are responsible
+  for only testing what you are authorized to.
+- **Detection-only / HYPOTHESIS contract** — the AI proposes; a human validates. No
+  auto-weaponization (no SQLMap `--dump`, no Metasploit auto-exploit).
+- **Evidence-backed validation** — a non-destructive validator re-checks each hypothesis and
+  marks it VALIDATED / REJECTED with SHA-256-hashed evidence, so false positives get filtered.
+- **Correlation + real-CVE grounding** — relates recon + findings into attack-path hypotheses,
+  citing **real** CVEs from live NVD/OSV lookups (hallucinated CVE IDs are stripped).
+- **AI attack-chain planner** — grounded in the MITRE capability matrix; emits ordered steps
+  with success criteria, a NetworkX dependency graph, and a PoC write-up.
+- **7-agent orchestration** — Recon → VulnAnalysis → Correlation → ChainPlanner → Bypass → PoC
+  → Report, runnable in one call (`/orchestrate`).
+- **Reports** — Markdown, JSON, and **SARIF 2.1.0** (for CI / security tooling).
+- **Dashboard** at `/ui/` — severity/OWASP tiles, findings table, chain list, interactive
+  attack graph, and a ⚙ Target-setup panel.
+
+**Components**
+| Layer | Tech | Role |
+|---|---|---|
+| Backend | **FastAPI** (`main.py`, `uvicorn`) | orchestrates the pipeline over REST, binds to `127.0.0.1` |
+| Scan engine | **OWASP ZAP** (daemon, port 8090) | spider + passive/active web scanning |
+| Database | **PostgreSQL** (async, `asyncpg`) | findings, chains, evidence, audit trail |
+| AI planner | any **OpenAI-compatible LLM** (Groq default, or local Ollama) | proposes the attack chain |
+| Payload RAG | **ChromaDB** (offline embedding) | retrieves relevant attack payloads |
+| Frontend | **React + Cytoscape.js** via CDN (build-free) | dashboard at `/ui/` |
+
+## 2. How it works (the pipeline)
+
 ```
-`SECRET_KEY` is generated for you (and regenerated on first run if still blank), so the
-only secret you supply is your LLM API key. Everything else in `.env` ships with working
-defaults. The dashboard follows `ENGAGEMENT_TARGET`/`ENGAGEMENT_SCOPE` — it is not tied to
-any one target.
-
-## Prerequisites
-```bash
-# Start ZAP (manually installed, not via apt/docker)
-cd ~/ZAP_2.16.1
-nohup ./zap.sh -daemon -host 0.0.0.0 -port 8090 -config api.disablekey=true > ~/zap.log 2>&1 &
-
-# Start target
-docker start juice-shop
-
-# Start API server
-cd ~/attack-chain-orchestrator
-source .venv/bin/activate
-uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+  target ─▶ RECON ─▶ SCAN ─▶ VALIDATE ─▶ CORRELATE ─▶ CHAIN ─▶ REPORT
+          fingerprint  ZAP/      re-check   real-CVE    AI plans   MD / JSON
+          nmap/surface sqlmap…   + evidence  grounding  (grounded)  / SARIF
 ```
 
-## Frontend (dashboard)
-A React + Cytoscape.js dashboard is served by the API at **`/ui/`** (open
-`http://localhost:8000/ui/`). It shows the findings dashboard (severity/OWASP
-tiles + table), the chain list, and an interactive attack-graph per chain, plus a
-link to the Markdown report. It is build-free (React + Cytoscape via CDN), so no
-`npm`/build step is needed — just run the API.
+1. **Recon** — fingerprint the target (whatweb), port/service scan (nmap), build a persisted
+   attack-surface map.
+2. **Scan** — ZAP spiders the target, then (for `active`/`full` scans) runs the active scan;
+   other tools (sqlmap detection, etc.) add findings. Raw alerts are **deduplicated** and
+   severity-filtered into `candidate_findings` (all HYPOTHESIS).
+3. **Validate** — a non-destructive validator re-checks each finding and marks it
+   **VALIDATED / REJECTED** with hashed evidence (the false-positive killer).
+4. **Correlate** — relate recon + findings into attack-path hypotheses, each citing **real**
+   CVEs looked up live (NVD/OSV).
+5. **Chain** — the LLM plans an ordered attack chain, preferring VALIDATED (evidence-backed)
+   findings; output is capability-matrix-grounded, with a dependency graph and PoC.
+6. **Report** — one Markdown / JSON / SARIF report with findings, correlation, chains,
+   evidence, and the audit trail.
+
+**Scan types** (choose per run): `passive` (recon + ZAP spider/passive only — non-intrusive),
+`active` (+ active scan + sqlmap), or `full` (everything, default). **Live progress** — ZAP
+reports `phase` (spider/active/analysing) + `percent`, and `full_run.sh` waits for the scan to
+**actually complete** before reporting (see § Running it), so you never get a premature report.
+
+## 3. Install it on your machine
+
+### Prerequisites
+| Requirement | Notes |
+|---|---|
+| **Linux or macOS** | developed/tested on Ubuntu |
+| **Python 3.11+** | tested on 3.14 |
+| **PostgreSQL 13+** | local, on `localhost:5432` |
+| **OWASP ZAP 2.16+** | only for *active web* scans; passive recon works without it |
+| **Docker** *(optional)* | for the sandboxed scanners (nuclei, nikto, sqlmap, …) and/or a local lab target |
+| **An LLM API key** *(optional)* | Groq / OpenAI / OpenRouter / local Ollama — only needed for the AI chain planner |
+
+### Step-by-step
+```bash
+# 1) Get the code
+git clone https://github.com/Krishna-hacker-venom/attack-chain-orchestrator.git
+cd attack-chain-orchestrator
+
+# 2) Create the PostgreSQL database + user (defaults match .env.example)
+sudo -u postgres psql -c "CREATE USER chainuser WITH PASSWORD 'root';"
+sudo -u postgres psql -c "CREATE DATABASE attackchain OWNER chainuser;"
+#   (or edit DATABASE_URL in .env to point at your own DB)
+
+# 3) One-time setup: creates .env, auto-generates SECRET_KEY, builds .venv, installs deps
+./setup.sh
+
+# 4) Add ONE LLM API key to .env (skip only if you don't need AI chain planning):
+#      LLM_API_KEY=sk-...     (+ LLM_BASE_URL / LLM_MODEL for non-Groq / local)
+#      GROQ_API_KEY=gsk_...   (Groq default)
+
+# 5) (Optional) start OWASP ZAP for active web scans
+~/ZAP_2.16.1/zap.sh -daemon -host 0.0.0.0 -port 8090 -config api.disablekey=true &
+
+# 6) Start the tool (idempotent; binds to 127.0.0.1, prints the active profile)
+./run.sh
+```
+Then open the dashboard at **http://127.0.0.1:8000/ui/**, or run the whole pipeline from the
+CLI: `./full_run.sh https://your-authorized-target` (see § Running it).
+
+- **`./setup.sh`** is idempotent: it won't overwrite an existing `.env` or secret. `SECRET_KEY`
+  is generated for you, so the only secret you add by hand is your LLM API key. Everything else
+  in `.env` ships with working defaults.
+- **`./run.sh`** checks Postgres is reachable, starts ZAP if it finds `~/ZAP_2.16.1/zap.sh`,
+  (re)starts the API, and prints `GET /health`. Safe to re-run.
+- **SAST tools are NOT installed by `setup.sh`** (semgrep's dependency pins conflict with the
+  app). Install them isolated only if you want `/scan/sast` — see the SAST note further down.
+
+### The dashboard
+The React + Cytoscape.js dashboard at **`/ui/`** is build-free (loaded via CDN — no `npm`/build
+step). It shows the findings dashboard (severity/OWASP tiles + table), the chain list, an
+interactive attack-graph per chain, a link to the Markdown report, and a **⚙ Target setup**
+panel that sets the engagement (name/scope/target/rate/mode) live — no restart. It follows
+`ENGAGEMENT_TARGET`/`ENGAGEMENT_SCOPE`; it is not tied to any one target.
 
 ## LLM Configuration (bring your own API)
 The chain planner uses any OpenAI-compatible API. Set these in `.env` (no code change needed):
@@ -66,10 +146,14 @@ the planner then refuses to start against any non-local endpoint. `GET /health`
 reports the active posture under `engagement.external_llm`.
 
 ## Engagement Profile (authorized programs only)
-`ScopeGuard` confines every tool to an explicit allow-list. For an authorized
-engagement (e.g. a bug-bounty program you are enrolled in), set in `.env`:
+The tool uses an **operator-trust model**, like `nmap`/`ZAP`/Burp: by default it runs
+against **any target you point it at** — no "out of scope" wall — because only you know
+which targets you are authorized to test. **`ScopeGuard` is optional confinement**, not a
+default roadblock: set `ENGAGEMENT_SCOPE` only when you want to *lock* a run to a
+program's assets (recommended for bug bounty — it blocks typos and off-scope redirects).
+For such an authorized engagement, set in `.env`:
 ```bash
-ENGAGEMENT_SCOPE=app.example.com         # in-scope host(s)/CIDR(s), comma-separated
+ENGAGEMENT_SCOPE=app.example.com         # OPTIONAL: confine to these host(s)/CIDR(s); blank = any target
 ENGAGEMENT_RPS=5                         # request-rate cap the program requires
 ENGAGEMENT_HEADER=X-Program: your-user   # identification header required by the program
 ENGAGEMENT_AUTH=Cookie: session=...      # authenticated-session header (optional)
@@ -87,16 +171,17 @@ are **not** implied — list each in-scope host explicitly. `GET /health` echoes
 active profile. **You** run scans against your authorized scope; respect the
 program's scope and rules at all times.
 
-**Unrestricted mode (no scope set).** If `ENGAGEMENT_SCOPE` is left blank/unset,
-`ScopeGuard` runs **unrestricted** — every target is allowed and no request is
-"out of scope. Access denied." This is for programs where nothing is out of scope,
-so you need not reconfigure a scope each time. It is explicit, not silent: `GET
-/health` reports `"scope": "*"` + `"scope_unrestricted": true`, and the API logs an
-`[scope] ... UNRESTRICTED mode` line at startup. `SAFE_MODE`, the `ENGAGEMENT_RPS`
-cap, and the detection-only (HYPOTHESIS) contract still apply independently. Set
-`ENGAGEMENT_SCOPE` to confine scanning to specific hosts. Covered by
-`test_scope_unrestricted.py`. Authorization remains **your** responsibility —
-only scan what you are permitted to.
+**Unrestricted mode is the DEFAULT.** With `ENGAGEMENT_SCOPE` blank/unset (the shipped
+default), `ScopeGuard` runs **unrestricted** — every target is allowed and no request is
+"out of scope. Access denied." So the tool works on any target out of the box, and a
+pentester never has to pre-register a scope just to start. It is explicit, not silent:
+`GET /health` reports `"scope": "*"` + `"scope_unrestricted": true`, and the API logs an
+`[scope] ... UNRESTRICTED mode` line at startup. `SAFE_MODE`, the `ENGAGEMENT_RPS` cap,
+and the detection-only (HYPOTHESIS) contract still apply independently. Set
+`ENGAGEMENT_SCOPE` only to *confine* scanning to specific hosts (and `full_run.sh
+<target>` auto-scopes that one run to the target you pass). Covered by
+`test_scope_unrestricted.py`. Authorization remains **your** responsibility — only scan
+what you are permitted to.
 
 **Authenticated scanning.** Set `ENGAGEMENT_AUTH` to a `Cookie:`/`Authorization:`
 header and every outbound scan request carries it, so the tools test as the
@@ -109,18 +194,35 @@ only while each hop stays in scope (`scope_redirect_hook`); an off-scope hop rai
 `ScopeEscapeError` *before* the request is sent — so auth headers never leak to a
 host you are not authorized to touch. Covered by `test_scope_redirect.py`.
 
-## Quick start — run against an authorized target
+## Configure a target & run an engagement
+
+Once installed (§ 3), this is the day-to-day flow: set a target, then run.
+**Set the target once with `./new-target.sh`** — it collects the engagement info
+(name, scope, target URL, rate cap, identification/auth headers, scan mode) and writes
+it into `.env`, the single source of truth that `engagement.py` propagates to every
+scanner. Secrets (`LLM_API_KEY` / `SECRET_KEY` / DB) are never touched and the old
+`.env` is backed up to `.env.bak`.
 
 ```bash
 cd ~/attack-chain-orchestrator
-cp .env.example .env            # first time only
-nano .env                       # set ENGAGEMENT_SCOPE / RPS / HEADER, rotate GROQ_API_KEY
-./run.sh                        # starts API on 127.0.0.1:8000 (not exposed), shows profile
+./new-target.sh                      # interactive — current values shown as defaults
+#   or prepare it ahead of time:
+cp new-target.env.template my.env    # fill the values, then:
+./new-target.sh --from my.env        # apply non-interactively
+./new-target.sh --show               # print the active engagement profile
+./run.sh                             # (re)start API on 127.0.0.1:8000, shows profile
 ./engage.sh https://your-authorized-target   # passive recon + WAF detect + surface + plan + report
 ```
 
-`run.sh` is idempotent (safe to re-run). `engage.sh` prints the active-scan commands
-at the end for you to run deliberately.
+`new-target.sh` only writes config — it never runs a scan, and it only ever touches the
+whitelisted `ENGAGEMENT_*` / `SCAN_MODE` / `SAFE_MODE` / `SAST_ALLOWED_ROOTS` keys.
+Leaving `ENGAGEMENT_SCOPE` blank = **unrestricted** (every target allowed). Choosing
+`active` mode prompts before it sets `SAFE_MODE=false`. `run.sh` is idempotent (safe to
+re-run). `engage.sh` prints the active-scan commands at the end for you to run deliberately.
+
+**Or run the whole pipeline in one command** with `./full_run.sh <target> [scan-type] [wait]`
+— recon → scan → validate → correlate → chain → report, with live ZAP progress. See
+[§ Running it](#running-it-full_runsh-target-scan-type-wait) for scan types and timing.
 
 ### Safety controls (in `.env`)
 - **`SAFE_MODE=true`** (default): active/intrusive scanners (ZAP active, nuclei, nikto,
@@ -138,8 +240,8 @@ at the end for you to run deliberately.
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/health` | GET | Health check |
-| `/scan/zap/full?target=<url>` | POST | Trigger full ZAP scan (spider + active scan) |
-| `/scan/zap/{scan_id}` | GET | Poll scan status; returns findings + AI chain when done |
+| `/scan/zap/full?target=<url>&active=<bool>` | POST | Trigger ZAP scan. `active=true` (default) = spider + active scan; `active=false` = spider + passive scan only (the **passive** scan type — non-intrusive) |
+| `/scan/zap/{scan_id}` | GET | Poll scan status: `status` (running/completed/failed) **plus live `phase` (spider / active_scan / analyzing) + `percent` + `urls_found`** so you can show real completion progress; returns findings + AI chain when done |
 | `/scan/nmap` | POST | Nmap port/service scan |
 | `/scan/nuclei?target=<url>` | POST | Nuclei templates (sandboxed Docker) |
 | `/scan/nikto?target=<url>` | POST | Nikto web scan (sandboxed `ghcr.io/sullo/nikto`, JSON) |
@@ -228,6 +330,8 @@ export SEMGREP_BIN=~/.sast-venv/bin/semgrep
 ### Engagement / project management (spec Module 1)
 | Endpoint | Method | Purpose |
 |---|---|---|
+| `/engagement` | GET | The active engagement profile (name, scope, target, rps, mode) |
+| `/engagement/configure` | POST | **Set the target from inside the tool** (the "new target" template, served). JSON body with any of `name` / `scope` / `target` / `rps` / `header` / `auth` / `scan_mode` / `safe_mode` / `sast_roots` — only the fields you send change. Persists to `.env` **and applies live (no restart)**: settings are read per-request and `scope_guard` is rebuilt in place. The dashboard's **⚙ Target setup** panel calls this; `./new-target.sh` is the CLI equivalent. `auth` is write-only (never echoed back). |
 | `/projects` | POST / GET | Create / list engagement projects |
 | `/projects/{id}/scope` | POST / GET | Add / list DB-backed scope assets for a project |
 | `/projects/{id}/authorize` | POST | Record an authorization attestation for a project |
@@ -283,6 +387,21 @@ sweep; without it the route returns a clear privilege error instead of failing.
 5. Deduplicated findings saved to Postgres as `CandidateFinding` rows
 6. High/Medium findings sent to Groq, which returns a suggested multi-step attack chain
 7. Result (findings + chain) cached in-memory, retrievable via `/scan/zap/{scan_id}`
+
+### Running it: `full_run.sh <target> [scan-type] [wait]`
+```bash
+./full_run.sh https://app.target.com              # full scan (default)
+./full_run.sh https://app.target.com passive      # non-intrusive: recon + ZAP spider/passive only
+./full_run.sh https://app.target.com active 1800  # active scan, wait up to 1800s for ZAP to finish
+```
+- **Scan type** (`passive` | `active` | `full`, default `full`): `passive` runs recon + the ZAP
+  spider/passive scan only (no active scan, no sqlmap); `active`/`full` add the intrusive
+  active scan + sqlmap detection.
+- **Timing matters.** A real active scan takes **many minutes** — the script now **waits for
+  ZAP to actually complete** (default up to 1800s / 30 min) and prints **live progress**
+  (`spider 60%` → `active scan 25%` → `analysing`). If ZAP doesn't finish within the wait,
+  the run warns that the report is **PARTIAL** and tells you to re-run with a longer wait,
+  rather than silently reporting a half-finished scan as if it were complete.
 
 ## Known Operational Gotchas
 1. **Never restart uvicorn while a ZAP scan is in progress.** ZAP keeps running independently; orphaned scans pile up and slow down/stall future scans. If this happens, reset ZAP with:
