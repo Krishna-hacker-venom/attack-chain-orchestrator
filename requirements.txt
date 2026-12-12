@@ -133,3 +133,11 @@ Werkzeug==3.1.9
 yarl==1.25.1
 zipp==4.1.2
 wafw00f==2.4.2
+# SAST tier tools are EXTERNAL binaries, intentionally NOT app dependencies:
+# semgrep's opentelemetry pins conflict with this app's (it downgrades
+# opentelemetry-* and breaks `import main`), so install it ISOLATED and expose it
+# via PATH or SEMGREP_BIN — do NOT `pip install semgrep` into this venv:
+#     python -m venv ~/.sast-venv && ~/.sast-venv/bin/pip install semgrep
+#     export SEMGREP_BIN=~/.sast-venv/bin/semgrep
+# codeql is a separate CLI too (github.com/github/codeql-cli-binaries, or CODEQL_BIN).
+# See app/tools/semgrep_adapter.py and app/tools/codeql_adapter.py.

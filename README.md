@@ -61,10 +61,15 @@ ENGAGEMENT_RPS=5                         # request-rate cap the program requires
 ENGAGEMENT_HEADER=X-Program: your-user   # identification header required by the program
 ENGAGEMENT_AUTH=Cookie: session=...      # authenticated-session header (optional)
 ```
-These propagate to the scanners automatically: `nuclei`/`httpx`/`katana` get
-`-rate-limit` + `-H`, `sqlmap` gets `--headers` + an equivalent `--delay`,
-`xsstrike`/`schemathesis` get their header flags, and the python-httpx probes
-(whatweb builtin, WAF, IDOR tester) attach the same headers. Wildcard subdomains
+These propagate to the scanners automatically **from one source of truth**
+(`app/core/engagement.py`): `nuclei`/`httpx`/`katana` get `-rate-limit` + `-H`,
+`schemathesis` gets `--rate-limit <rps>/s` + `-H`, `sqlmap` gets `--headers` + an
+equivalent `--delay`, `xsstrike` gets an inter-request `-d` delay + `--headers`.
+The python-httpx probes (whatweb builtin, WAF, IDOR tester) attach the same
+headers, and the WAF evasion sweep is proactively **paced** to the same req/s cap
+(an `engagement.Pacer`) so it never bursts past the program limit — on top of its
+reactive 429/Retry-After backoff. No request-generating tool ignores the cap; a
+regression test (`test_engagement_rate_cap.py`) enforces that. Wildcard subdomains
 are **not** implied — list each in-scope host explicitly. `GET /health` echoes the
 active profile. **You** run scans against your authorized scope; respect the
 program's scope and rules at all times.
@@ -122,6 +127,17 @@ at the end for you to run deliberately.
 | `/scan/masscan?target=<host>&ports=1-1000&rate=1000` | POST | Masscan fast port sweep (recon). Needs `CAP_NET_RAW`; returns a clear error if it can't open raw sockets |
 | `/scan/schemathesis?schema_url=<url>&base_url=<url>` | POST | Schemathesis OpenAPI property testing; cleanly skips when the target serves only Swagger UI (no machine-readable schema). Findings map to OWASP API Top 10 2023 |
 | `/scan/nmap/nse?target=<host>&scripts=safe&ports=80,443,3000` | POST | Nmap NSE — **whitelisted** safe/read-only scripts only (e.g. `http-security-headers`, `http-waf-detect`); intrusive/DoS/brute categories are rejected |
+| `/scan/sast?path=<local dir>&engine=semgrep\|codeql\|both` | POST | **SAST** — static source-code analysis (the source-code tier the black-box scanners can't cover). Reads LOCAL code only (never a remote target), so it runs in any scan-mode. `path` is confined to `SAST_ALLOWED_ROOTS` (default: this project) — the filesystem analog of `ScopeGuard`. Findings are CWE/OWASP-classified into the same store as the other scanners. Tools are **external/isolated** (not app deps): see note below |
+
+**SAST tool install (keep them OUT of the app venv).** `semgrep`'s `opentelemetry-*`
+pins conflict with this app's, so a plain `pip install semgrep` into `.venv` breaks
+`import main`. Install it isolated and expose it to the adapter:
+```bash
+python -m venv ~/.sast-venv && ~/.sast-venv/bin/pip install semgrep
+export SEMGREP_BIN=~/.sast-venv/bin/semgrep
+# CodeQL is a separate CLI: download from github.com/github/codeql-cli-binaries
+# (or set CODEQL_BIN). It builds a DB then runs the language's security suite.
+```
 
 ### Findings
 | Endpoint | Method | Purpose |

@@ -476,6 +476,8 @@ from app.tools.katana_adapter import KatanaAdapter
 from app.tools.whatweb_adapter import WhatWebAdapter
 from app.tools.masscan_adapter import MasscanAdapter
 from app.tools.schemathesis_adapter import SchemathesisAdapter
+from app.tools.semgrep_adapter import SemgrepAdapter
+from app.tools.codeql_adapter import CodeqlAdapter
 nuclei = NucleiAdapter(scope_guard)
 sqlmap = SqlmapAdapter(scope_guard)
 testssl = TestsslAdapter(scope_guard)
@@ -483,6 +485,81 @@ katana = KatanaAdapter(scope_guard)
 whatweb = WhatWebAdapter(scope_guard)
 masscan = MasscanAdapter(scope_guard)
 schemathesis = SchemathesisAdapter(scope_guard)
+# SAST (static source-code analysis) — read LOCAL code, never a remote target, so
+# no network ScopeGuard; path is confined by resolve_local_path_in_scope() instead.
+semgrep_sast = SemgrepAdapter()
+codeql_sast = CodeqlAdapter()
+_SAST_SEV = {"Critical": Severity.CRITICAL, "High": Severity.HIGH,
+             "Medium": Severity.MEDIUM, "Low": Severity.LOW,
+             "Informational": Severity.INFO}
+
+
+@app.post("/scan/sast")
+async def scan_sast(path: str = ".", engine: str = "semgrep",
+                    config: str = "auto", language: "str | None" = None,
+                    db: AsyncSession = Depends(get_db)):
+    """SAST — static source-code analysis over a LOCAL path (semgrep and/or codeql).
+
+    This reads source code; it never sends a request to a remote target, so it is
+    detection-only and runs in any scan-mode. `engine`: semgrep | codeql | both.
+    The path is confined to the allowed SAST roots (SAST_ALLOWED_ROOTS, default this
+    project's root) — the filesystem analog of ScopeGuard — so it cannot be aimed at
+    arbitrary files or escape via `..`/symlinks. Findings land in the same
+    CandidateFinding store (OWASP-classified) as the black-box scanners, so /report,
+    /candidate-findings and the dashboard pick them up.
+    """
+    from app.core.scope_guard import resolve_local_path_in_scope, ScopePathError
+    try:
+        real = resolve_local_path_in_scope(path)
+    except ScopePathError as e:
+        db.add(AuditLog(event_type="SCOPE_CHECK", target=str(path)[:255], tool_name="sast",
+                        result="REJECTED", reason=str(e)[:500]))
+        await db.commit()
+        raise HTTPException(status_code=403, detail=f"Path out of SAST scope: {e}")
+    if not rate_limiter.allow("sast", real):
+        db.add(AuditLog(event_type="RATE_LIMIT", target=real[:255], tool_name="sast",
+                        result="REJECTED", reason="rate limit exceeded"))
+        await db.commit()
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    db.add(AuditLog(event_type="SCOPE_CHECK", target=real[:255], tool_name="sast", result="ALLOWED"))
+    await db.commit()
+
+    engine = (engine or "semgrep").lower()
+    engines = ["semgrep", "codeql"] if engine == "both" else [engine]
+    scan_id = str(uuid.uuid4())
+    all_findings: list = []
+    errors: list = []
+    for eng in engines:
+        if eng == "semgrep":
+            results = await asyncio.to_thread(semgrep_sast.execute, real, config)
+        elif eng == "codeql":
+            results = await asyncio.to_thread(codeql_sast.execute, real, language)
+        else:
+            errors.append(f"unknown engine: {eng}")
+            continue
+        for f in results:
+            if "error" in f:
+                errors.append(f"{eng}: {f['error']}")
+                continue
+            db.add(CandidateFinding(
+                scan_id=scan_id,
+                target=real[:255],
+                source_tool=eng,
+                alert_name=str(f.get("name") or "sast-finding")[:255],
+                url=str(f.get("url") or f.get("file") or real),
+                param=None,
+                risk=_SAST_SEV.get(f.get("severity", "Informational"), Severity.INFO),
+                confidence=str(f.get("confidence"))[:20] if f.get("confidence") else None,
+                owasp_category=classify(f),
+                affected_urls_count=1,
+                raw_evidence=(f.get("message") or f.get("evidence") or "") or None,
+                status=FindingStatus.HYPOTHESIS,
+            ))
+            all_findings.append(f)
+    await db.commit()
+    return {"path": real, "engine": engine, "scan_id": scan_id,
+            "count": len(all_findings), "errors": errors, "findings": all_findings}
+
 
 @app.post("/scan/nuclei")
 async def run_nuclei(target: str, severity: str = "low,medium,high,critical",

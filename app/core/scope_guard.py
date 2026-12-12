@@ -1,4 +1,5 @@
 import ipaddress
+import os
 import socket
 from typing import List
 from urllib.parse import urlparse
@@ -65,6 +66,43 @@ class ScopeGuard:
                 status_code=403,
                 detail=f"Target {target} is out of scope. Access denied.",
             )
+
+
+class ScopePathError(Exception):
+    """Raised when a SAST path is missing or would escape the allowed filesystem
+    roots — the filesystem analog of an out-of-scope network target."""
+
+
+def _default_sast_roots() -> List[str]:
+    """SAST roots from config (SAST_ALLOWED_ROOTS), else this project's root dir.
+    Lazy import so this module stays import-safe without config."""
+    try:
+        from app.core.config import settings
+        roots = [r.strip() for r in (getattr(settings, "sast_allowed_roots", "") or "").split(",") if r.strip()]
+    except Exception:
+        roots = []
+    if roots:
+        return roots
+    # app/core/scope_guard.py -> app/core -> app -> <repo root>
+    return [os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))]
+
+
+def resolve_local_path_in_scope(path: str, allowed_roots: "List[str] | None" = None) -> str:
+    """Resolve `path` to a real absolute path and confine it to the allowed roots.
+
+    This is the filesystem counterpart of ScopeGuard: SAST tools (semgrep/codeql)
+    read local source, so a path must be verified NOT to escape the allow-list via
+    `..`, symlinks, or an absolute path elsewhere (e.g. /etc, ~/.ssh). Returns the
+    canonical real path on success; raises ScopePathError otherwise."""
+    roots = allowed_roots or _default_sast_roots()
+    real = os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+    if not os.path.exists(real):
+        raise ScopePathError(f"path does not exist: {path}")
+    for root in roots:
+        rroot = os.path.realpath(os.path.abspath(os.path.expanduser(root)))
+        if real == rroot or real.startswith(rroot + os.sep):
+            return real
+    raise ScopePathError(f"path {path!r} is outside the allowed SAST roots {roots}")
 
 
 class ScopeEscapeError(Exception):

@@ -44,6 +44,14 @@ class Settings(BaseSettings):
     # commit mat karo; /health sirf iski presence (true/false) dikhata hai, value nahi.
     engagement_auth: str = ""
 
+    # --- SAST (source-code / static analysis) scope ---
+    # SAST (semgrep/codeql) reads LOCAL source code, so it is confined to a
+    # filesystem allow-list (the analog of ENGAGEMENT_SCOPE for hosts) — it cannot be
+    # pointed at /etc, ~/.ssh, or escape via `..`/symlinks. Comma-separated absolute
+    # dirs; empty => defaults to this project's root. e.g.:
+    #   SAST_ALLOWED_ROOTS=/home/ubuntu/attack-chain-orchestrator,/home/ubuntu/some-repo
+    sast_allowed_roots: str = ""
+
     # --- Safety controls ---
     # SAFE_MODE on (default) => active/intrusive tools (ZAP active scan, nuclei,
     # nikto, sqlmap, xsstrike, masscan, nmap, NSE, IDOR, chain-execute, WAF
