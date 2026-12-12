@@ -33,6 +33,13 @@ class Settings(BaseSettings):
     #   ENGAGEMENT_RPS=5
     #   ENGAGEMENT_HEADER=X-Intigriti: your-username
     engagement_scope: str = "127.0.0.1/32,localhost"
+    # Primary target URL the dashboard (/ui) and engage flow default to. OPTIONAL —
+    # if blank it is derived from the first ENGAGEMENT_SCOPE entry (bare host ->
+    # https://host). Set it when the host needs a specific scheme/port/path, e.g.
+    #   ENGAGEMENT_TARGET=http://localhost:3000   (local Juice Shop lab)
+    #   ENGAGEMENT_TARGET=https://www.example.com
+    # Its host must also be in ENGAGEMENT_SCOPE, or scans against it are 403'd.
+    engagement_target: str = ""
     engagement_rps: int = 0            # 0 = no explicit cap (local lab); program ke liye e.g. 5
     engagement_header: str = ""        # "Name: value" — har outbound scan request par bheja jayega
     # Authenticated scanning: ek session/auth header line jo har outbound scan

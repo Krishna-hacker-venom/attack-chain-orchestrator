@@ -141,11 +141,31 @@ def schemathesis_flags() -> list[str]:
     return flags
 
 
+def default_target() -> str:
+    """The primary target URL the dashboard (/ui) and engage flow default to, so the
+    UI is NOT hard-wired to any one target (e.g. Juice Shop). Precedence:
+      1. ENGAGEMENT_TARGET, if set (use verbatim — honours scheme/port/path)
+      2. else the first ENGAGEMENT_SCOPE entry: a URL is used as-is; a bare host (CIDR
+         suffix dropped) is wrapped as https://host
+      3. else empty (nothing configured)."""
+    t = (getattr(settings, "engagement_target", "") or "").strip()
+    if t:
+        return t
+    first = next((s.strip() for s in (settings.engagement_scope or "").split(",") if s.strip()), "")
+    if not first:
+        return ""
+    if "://" in first:
+        return first
+    host = first.split("/")[0]            # drop any CIDR suffix
+    return f"https://{host}" if host else ""
+
+
 def describe() -> dict:
     """Human-readable snapshot of the active engagement rules (for /health etc.).
     Never leaks the auth header value — only whether one is set."""
     return {
         "scope": settings.engagement_scope,
+        "default_target": default_target() or None,
         "rps_cap": _rps() or None,
         "header": _header() or None,
         "authenticated": bool(_auth()),

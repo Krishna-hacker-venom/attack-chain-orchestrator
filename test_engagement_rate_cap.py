@@ -72,6 +72,31 @@ def test_no_cap_configured_is_a_clean_no_op():
         settings.engagement_rps = saved
 
 
+def test_default_target_resolution():
+    """The dashboard target is config-driven, never hard-coded to one host."""
+    saved_t, saved_s = settings.engagement_target, settings.engagement_scope
+    try:
+        # 1. explicit ENGAGEMENT_TARGET wins, verbatim
+        settings.engagement_target = "http://localhost:3000"
+        settings.engagement_scope = "www.example.com"
+        assert eng.default_target() == "http://localhost:3000"
+        # 2. blank target -> derived from first scope host (bare host -> https)
+        settings.engagement_target = ""
+        settings.engagement_scope = "www.example.com,api.example.com"
+        assert eng.default_target() == "https://www.example.com"
+        # 3. scope entry that is already a URL is used as-is
+        settings.engagement_scope = "http://10.0.0.5:8080"
+        assert eng.default_target() == "http://10.0.0.5:8080"
+        # 4. CIDR suffix is dropped
+        settings.engagement_scope = "10.0.0.0/24"
+        assert eng.default_target() == "https://10.0.0.0"
+        # 5. nothing configured -> empty
+        settings.engagement_scope = ""
+        assert eng.default_target() == ""
+    finally:
+        settings.engagement_target, settings.engagement_scope = saved_t, saved_s
+
+
 def test_pacer_interval_matches_the_cap(rps5):
     # The httpx-probe counterpart to -rate-limit: 5 req/s -> at least 0.2s apart.
     assert eng.Pacer().min_interval == pytest.approx(0.2)

@@ -85,7 +85,10 @@ function Graph({ chainId }) {
 }
 
 function App() {
-  const [target, setTarget] = useState("http://localhost:3000");
+  // Target is NOT hard-coded. It is resolved from the backend engagement config
+  // (ENGAGEMENT_TARGET, else derived from ENGAGEMENT_SCOPE) on first load, so the
+  // dashboard follows whatever target you set in .env — no code edit needed.
+  const [target, setTarget] = useState("");
   const [chains, setChains] = useState([]);
   const [sel, setSel] = useState(null);
   const [report, setReport] = useState(null);
@@ -93,12 +96,22 @@ function App() {
   const [agentRun, setAgentRun] = useState(null);
   const [orchestrating, setOrchestrating] = useState(false);
 
-  const load = useCallback(() => {
+  const load = useCallback((tgt) => {
+    // tgt may be a string (explicit) or a click event (from the Load button) — only
+    // a non-empty string overrides the current target state.
+    const q = (typeof tgt === "string" && tgt) ? tgt : target;
     setErr(null);
     api("/chains").then(setChains).catch(e=>setErr("chains: "+e));
-    api(`/report?target=${encodeURIComponent(target)}&format=json`).then(setReport).catch(e=>setErr("report: "+e));
+    if (!q) { setReport(null); return; }
+    api(`/report?target=${encodeURIComponent(q)}&format=json`).then(setReport).catch(e=>setErr("report: "+e));
   }, [target]);
-  useEffect(() => { load(); }, []);
+  // On first mount, ask the backend for the configured target, then load its data.
+  useEffect(() => {
+    api("/health")
+      .then(h => (h && h.engagement && h.engagement.default_target) || "")
+      .catch(() => "")
+      .then(dt => { if (dt) setTarget(dt); load(dt); });
+  }, []);
 
   const runOrchestrate = useCallback(() => {
     setOrchestrating(true); setErr(null); setAgentRun(null);
