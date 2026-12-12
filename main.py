@@ -349,6 +349,66 @@ async def validate_finding(finding_id: int, update: ValidationUpdate, db: AsyncS
     return finding
 
 
+@app.post("/findings/validate")
+async def validate_target_findings(target: str, limit: int = 100,
+                                   db: AsyncSession = Depends(get_db)):
+    """Non-destructively RE-CHECK the HYPOTHESIS findings for `target` and mark each
+    VALIDATED / REJECTED (false positive) / left HYPOTHESIS (unverified), attaching the
+    captured request/response as Evidence. The false-positive killer (gap #1): it only
+    REJECTS what it can disprove and only VALIDATES what it can re-observe — grounded
+    (#5) and reproducible (#4). Rate-capped + scope-guarded like every other tool."""
+    await _guard(db, "validator", target)
+    from app.services.validator import validate_finding as run_validation
+    from app.services.evidence import to_evidence_kwargs
+    from app.core.engagement import request_headers, Pacer
+
+    rows = (await db.execute(
+        select(CandidateFinding)
+        .where(CandidateFinding.target.like(f"{target}%"))
+        .where(CandidateFinding.status == FindingStatus.HYPOTHESIS)
+        .order_by(CandidateFinding.id)
+        .limit(max(1, min(int(limit or 100), 500)))
+    )).scalars().all()
+
+    headers = request_headers() or None
+    pacer = Pacer()
+    summary = {"VALIDATED": 0, "REJECTED": 0, "UNVERIFIED": 0}
+    results = []
+    for f in rows:
+        verdict = await asyncio.to_thread(
+            run_validation, alert_name=f.alert_name, url=f.url, param=f.param,
+            owasp=f.owasp_category, headers=headers, pacer=pacer)
+        v = verdict["verdict"]
+        summary[v] = summary.get(v, 0) + 1
+        ev = verdict.get("evidence")
+        if ev:
+            db.add(Evidence(**to_evidence_kwargs(
+                ev, target=f.target, finding_id=f.id, source_tool="validator")))
+        f.confidence = (verdict.get("confidence") or "")[:20] or None
+        if v == "VALIDATED":
+            f.status = FindingStatus.VALIDATED
+            exists = (await db.execute(select(ValidatedFinding.id).where(
+                ValidatedFinding.candidate_finding_id == f.id))).scalars().first()
+            if not exists:
+                db.add(ValidatedFinding(
+                    candidate_finding_id=f.id, target=f.target, source_tool=f.source_tool,
+                    alert_name=f.alert_name, url=f.url, param=f.param, risk=f.risk,
+                    owasp_category=f.owasp_category, validated_by="auto-validator",
+                    note=(verdict.get("reason") or "")[:500] or None))
+        elif v == "REJECTED":
+            f.status = FindingStatus.REJECTED
+            stale = (await db.execute(select(ValidatedFinding).where(
+                ValidatedFinding.candidate_finding_id == f.id))).scalars().first()
+            if stale:
+                await db.delete(stale)
+        # UNVERIFIED -> status stays HYPOTHESIS (we never reject what we can't disprove)
+        results.append({"id": f.id, "alert_name": f.alert_name, "verdict": v,
+                        "check": verdict.get("check"), "confidence": verdict.get("confidence"),
+                        "reason": verdict.get("reason")})
+    await db.commit()
+    return {"target": target, "checked": len(rows), **summary, "results": results}
+
+
 @app.get("/validated-findings")
 async def list_validated_findings(target: Optional[str] = None,
                                   db: AsyncSession = Depends(get_db)):
@@ -833,10 +893,16 @@ _SEVERITY_RANK = {Severity.CRITICAL: 0, Severity.HIGH: 1, Severity.MEDIUM: 2,
 
 
 @app.post("/chains/generate")
-async def generate_chain_from_db(target: str, limit: int = 25,
+async def generate_chain_from_db(target: str, limit: int = 25, grounded: bool = True,
                                  db: AsyncSession = Depends(get_db)):
     """Pull this target's stored candidate_findings and plan an attack chain from
-    them (via the Groq planner), persisting it to attack_chains + chain_steps."""
+    them (via the Groq planner), persisting it to attack_chains + chain_steps.
+
+    GROUNDED AI (gap #5): by default the planner is fed ONLY findings that the
+    non-destructive validator confirmed (status=VALIDATED) — re-observed,
+    evidence-backed facts — so the LLM can't build a chain on a hallucinated or
+    false-positive finding. REJECTED findings are never used. Pass grounded=false to
+    plan from raw hypotheses (less reliable; clearly flagged in the response)."""
     try:
         scope_guard.validate_or_raise(target)
     except Exception as e:
@@ -849,11 +915,22 @@ async def generate_chain_from_db(target: str, limit: int = 25,
     await db.commit()
 
     # Match the exact target and any deeper URL under it (e.g. .../search?q=).
-    result = await db.execute(
-        select(CandidateFinding).where(CandidateFinding.target.like(f"{target}%"))
-    )
-    findings = result.scalars().all()
+    # Never plan from a proven false positive.
+    q = (select(CandidateFinding)
+         .where(CandidateFinding.target.like(f"{target}%"))
+         .where(CandidateFinding.status != FindingStatus.REJECTED))
+    if grounded:
+        q = q.where(CandidateFinding.status == FindingStatus.VALIDATED)
+    findings = (await db.execute(q)).scalars().all()
     if not findings:
+        if grounded:
+            raise HTTPException(
+                status_code=409,
+                detail=f"No VALIDATED findings for {target!r}. Run POST "
+                       f"/findings/validate?target={target} first so the plan is grounded "
+                       f"in re-observed, evidence-backed findings — or pass grounded=false "
+                       f"to plan from raw hypotheses (less reliable).",
+            )
         raise HTTPException(
             status_code=404,
             detail=f"No candidate_findings stored for target starting with {target!r}. "
@@ -867,6 +944,8 @@ async def generate_chain_from_db(target: str, limit: int = 25,
             "alert_name": f.alert_name,
             "param": f.param,
             "url": f.url,
+            "status": f.status.value if f.status else None,
+            "confidence": f.confidence,
         }
         for f in findings[:limit]
     ]
@@ -875,11 +954,13 @@ async def generate_chain_from_db(target: str, limit: int = 25,
     chain = await asyncio.to_thread(
         planner.generate_chain_from_web_findings, target, web_input
     )
-    await save_chain_to_db(db, chain, target, source="db_findings")
+    await save_chain_to_db(db, chain, target,
+                           source="validated_findings" if grounded else "db_findings")
     await db.commit()
 
     return {
         "target": target,
+        "grounded": grounded,
         "findings_available": len(findings),
         "findings_used": len(web_input),
         "chain_id": chain.chain_id,
@@ -1184,7 +1265,21 @@ async def generate_report(target: str, format: str = "markdown",
         select(AuditLog).where(AuditLog.target.like(like))
     )).scalars().all()
 
-    data = build_report_data(target, findings, chains, steps_by_chain, audits)
+    # Reproducible proof (gap #4): attach each finding's latest captured evidence
+    # (curl repro + response snippet + integrity hash) from the shared evidence table.
+    from app.services.evidence import summarize_evidence
+    ev_rows = (await db.execute(
+        select(Evidence).where(Evidence.target.like(like)).order_by(Evidence.id)
+    )).scalars().all()
+    evidence_by_finding = {}
+    for e in ev_rows:
+        if e.finding_id is not None:
+            summ = summarize_evidence(e.content)
+            if summ:
+                evidence_by_finding[e.finding_id] = summ  # last wins = most recent
+
+    data = build_report_data(target, findings, chains, steps_by_chain, audits,
+                             evidence_by_finding)
     if format == "json":
         return data
     if format == "sarif":
