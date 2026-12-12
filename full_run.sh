@@ -79,6 +79,18 @@ for r in d.get("results",[]):
     if r.get("verdict")=="VALIDATED": print(f"    ✓ [{r['id']}] {r['alert_name'][:48]} — {r.get('confidence')}")
 PY
 
+# --- 4.5) Correlation -----------------------------------------------------
+hdr "4.5 CORRELATE  (relate findings -> vuln hypotheses with real CVE examples)"
+curl -s -m150 -X POST "$B/correlate?target=$TARGET" -o /tmp/fr_corr.json 2>/dev/null
+python3 - <<'PY' 2>/dev/null || skip "correlate: no output"
+import json
+d=json.load(open("/tmp/fr_corr.json"))
+print(f"  components {len(d.get('components',[]))} (with CVEs {d.get('cve_components')}) · hypotheses {len(d.get('hypotheses',[]))}")
+for h in d.get("hypotheses",[])[:6]:
+    print(f"    [{h['severity']}] {h['owasp'][:26]} — {h['title'][:52]} (CVEs {len(h.get('cves',[]))} · rel {len(h.get('related_finding_ids',[]))})")
+if d.get("narrative"): print("  narrative:", d["narrative"][:200])
+PY
+
 # --- 5) Grounded attack chain ---------------------------------------------
 hdr "5. ATTACK CHAIN  (AI plans only from VALIDATED, evidence-backed findings)"
 code=$(curl -s -m120 -o /tmp/fr_chain.json -w '%{http_code}' -X POST "$B/chains/generate?target=$TARGET&grounded=true")

@@ -5,7 +5,7 @@ from fastapi.responses import PlainTextResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import os as _os
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete
 import uuid
 
 from app.core.config import settings
@@ -366,17 +366,25 @@ async def validate_target_findings(target: str, limit: int = 100,
         select(CandidateFinding)
         .where(CandidateFinding.target.like(f"{target}%"))
         .where(CandidateFinding.status == FindingStatus.HYPOTHESIS)
+        # Correlation hypotheses are derived from other findings, not directly
+        # re-fetchable — don't HTTP re-check them (their grounding is their sources).
+        .where(CandidateFinding.source_tool != "correlation")
         .order_by(CandidateFinding.id)
         .limit(max(1, min(int(limit or 100), 500)))
     )).scalars().all()
+
+    from urllib.parse import urljoin
 
     headers = request_headers() or None
     pacer = Pacer()
     summary = {"VALIDATED": 0, "REJECTED": 0, "UNVERIFIED": 0}
     results = []
     for f in rows:
+        # Some tools (e.g. nikto) store a path-only URL; re-checking needs an absolute
+        # URL, so resolve it against the target host.
+        url = f.url if (f.url or "").startswith("http") else urljoin(target, f.url or "")
         verdict = await asyncio.to_thread(
-            run_validation, alert_name=f.alert_name, url=f.url, param=f.param,
+            run_validation, alert_name=f.alert_name, url=url, param=f.param,
             owasp=f.owasp_category, headers=headers, pacer=pacer)
         v = verdict["verdict"]
         summary[v] = summary.get(v, 0) + 1
@@ -407,6 +415,85 @@ async def validate_target_findings(target: str, limit: int = 100,
                         "reason": verdict.get("reason")})
     await db.commit()
     return {"target": target, "checked": len(rows), **summary, "results": results}
+
+
+@app.post("/correlate")
+async def correlate_target(target: str, limit: int = 150,
+                           db: AsyncSession = Depends(get_db)):
+    """Correlation engine: relate what recon observed into grounded vuln hypotheses.
+    Each is tied to a REAL example — the actual CVEs for a detected outdated component
+    (live NVD/OSV, generic token only, target never sent), or the real findings that
+    imply an attack. The LLM only narrates; invented CVE ids are stripped. Every
+    hypothesis is stored as a HYPOTHESIS so it flows into validate -> report."""
+    await _guard(db, "correlate", target)
+    from app.services.fingerprint import fingerprint_tech
+    from app.services import cve_lookup
+    from app.services.correlation import correlate as run_correlate
+    from app.core.engagement import request_headers, Pacer
+
+    headers = request_headers() or None
+    pacer = Pacer()
+    # 1) recon: non-destructive tech fingerprint
+    components = await asyncio.to_thread(fingerprint_tech, target, headers=headers, pacer=pacer)
+    # 2) real CVEs per detected component (generic token only — target NEVER sent)
+    cve_map = {}
+    for c in components:
+        recs = await asyncio.to_thread(cve_lookup.lookup, c["name"], c.get("version"),
+                                       c.get("ecosystem"))
+        if recs:
+            cve_map[(c["name"], c.get("version") or "")] = recs
+    # 3) the target's real findings (never plan off a rejected one)
+    rows = (await db.execute(
+        select(CandidateFinding)
+        .where(CandidateFinding.target.like(f"{target}%"))
+        .where(CandidateFinding.status != FindingStatus.REJECTED)
+        .where(CandidateFinding.source_tool != "correlation")
+        .order_by(CandidateFinding.id).limit(max(1, min(int(limit or 150), 500)))
+    )).scalars().all()
+    findings = [{"id": f.id, "alert_name": f.alert_name,
+                 "status": f.status.value if f.status else None,
+                 "owasp": f.owasp_category, "evidence": f.raw_evidence} for f in rows]
+
+    # 4) optional LLM narration (grounded; CVE ids filtered inside run_correlate)
+    narrate = None
+    if settings.allow_external_llm:
+        def narrate(facts):
+            planner = _get_chain_planner()
+            prompt = ("You are a senior pentester. From these GROUNDED facts about one "
+                      "target, write one short paragraph on the most likely attack path. "
+                      "Do NOT invent CVE identifiers; use only what is given.\n\n" + facts)
+            resp = planner.client.chat.completions.create(
+                model=planner.model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2, max_tokens=320, **planner._provider_extra_kwargs())
+            return resp.choices[0].message.content
+
+    result = await asyncio.to_thread(run_correlate, target, cve_map=cve_map,
+                                     findings=findings, narrate=narrate)
+
+    # 5) persist hypotheses (idempotent: replace prior correlation rows for this target)
+    await db.execute(delete(CandidateFinding).where(
+        CandidateFinding.target.like(f"{target}%"),
+        CandidateFinding.source_tool == "correlation"))
+    sev_map = {"Critical": Severity.CRITICAL, "High": Severity.HIGH,
+               "Medium": Severity.MEDIUM, "Low": Severity.LOW, "Informational": Severity.INFO}
+    for h in result["hypotheses"]:
+        ev = h["rationale"]
+        if h.get("cves"):
+            ev += " | real CVEs: " + "; ".join(f"{c['id']} {c.get('url', '')}" for c in h["cves"][:5])
+        if h.get("related_finding_ids"):
+            ev += " | related findings: " + ",".join(str(i) for i in h["related_finding_ids"])
+        db.add(CandidateFinding(
+            scan_id="correlation", target=target, source_tool="correlation",
+            alert_name=h["title"][:255], url=target, param=None,
+            risk=sev_map.get(h["severity"], Severity.MEDIUM), confidence="hypothesis",
+            owasp_category=h["owasp"], affected_urls_count=1,
+            raw_evidence=ev[:4000], status=FindingStatus.HYPOTHESIS))
+    db.add(AuditLog(event_type="CORRELATE", target=target, tool_name="correlate",
+                    result="ALLOWED", reason=f"{len(result['hypotheses'])} hypotheses"))
+    await db.commit()
+    return {"target": target, "components": components, "cve_components": len(cve_map),
+            "hypotheses": result["hypotheses"], "narrative": result["narrative"]}
 
 
 @app.get("/validated-findings")
@@ -701,7 +788,9 @@ async def scan_nikto(target: str, db: AsyncSession = Depends(get_db)):
             scan_id=scan_id,
             target=target,
             source_tool="nikto",
-            alert_name=finding["id"],
+            # Use the human-readable message as the name (nikto's numeric id alone is
+            # meaningless in a report); keep the id in the evidence for traceability.
+            alert_name=(finding.get("message") or finding.get("id") or "nikto finding")[:255],
             url=finding["url"],
             param=None,
             risk=Severity.INFO,
@@ -711,7 +800,7 @@ async def scan_nikto(target: str, db: AsyncSession = Depends(get_db)):
                 "name": finding["message"],
             }),
             affected_urls_count=1,
-            raw_evidence=finding["message"],
+            raw_evidence=f"[nikto id {finding.get('id')}] {finding.get('message', '')}",
         )
         db.add(cf)
         saved.append(cf)

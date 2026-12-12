@@ -13,7 +13,17 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import pytest
+
 from app.services.validator import validate_finding
+from app.services import validator as _v
+
+
+@pytest.fixture(autouse=True)
+def _clear_baseline():
+    _v._baseline_cache.clear()
+    yield
+    _v._baseline_cache.clear()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -41,6 +51,12 @@ class _Handler(BaseHTTPRequestHandler):
                 headers["Access-Control-Allow-Credentials"] = "true"
         elif path == "/dir":
             body = "<html><head><title>Index of /uploads</title></head><body>Index of /</body></html>"
+        elif path == "/missing.bak":
+            self.send_response(404); self.end_headers(); self.wfile.write(b"nope"); return
+        elif path == "/real.bak":
+            headers = {"Content-Type": "application/octet-stream"}; body = "REALBINARYBACKUP"
+        # every other path (incl. the random baseline probe and /backup.tar) -> the
+        # same "<html>ok</html>" catch-all, exactly like a SPA fallback.
         self.send_response(200)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -132,6 +148,38 @@ def test_directory_listing_validated():
         v = validate_finding(alert_name="Directory Browsing",
                              url=f"http://127.0.0.1:{port}/dir")
         assert v["verdict"] == "VALIDATED" and v["check"] == "dir-listing"
+    finally:
+        srv.shutdown()
+
+
+def test_spa_catch_all_backup_file_rejected():
+    """The #1 false-positive killer: a backup file that is really just the 200
+    catch-all must be REJECTED, not reported as an exposed file."""
+    srv, port = _serve()
+    try:
+        v = validate_finding(alert_name="Potentially interesting backup/cert file found",
+                             url=f"http://127.0.0.1:{port}/backup.tar")
+        assert v["verdict"] == "REJECTED" and v["check"] == "resource:catch-all"
+    finally:
+        srv.shutdown()
+
+
+def test_real_backup_file_validated():
+    srv, port = _serve()
+    try:
+        v = validate_finding(alert_name="backup file found",
+                             url=f"http://127.0.0.1:{port}/real.bak")
+        assert v["verdict"] == "VALIDATED" and v["check"] == "resource"
+    finally:
+        srv.shutdown()
+
+
+def test_missing_file_404_rejected():
+    srv, port = _serve()
+    try:
+        v = validate_finding(alert_name="backup file found",
+                             url=f"http://127.0.0.1:{port}/missing.bak")
+        assert v["verdict"] == "REJECTED"
     finally:
         srv.shutdown()
 

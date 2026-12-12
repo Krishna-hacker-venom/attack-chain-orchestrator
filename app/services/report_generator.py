@@ -15,15 +15,33 @@ from typing import Any
 
 
 SEV_ORDER = ["Critical", "High", "Medium", "Low", "Informational"]
+_STATUS_RANK = {"VALIDATED": 0, "HYPOTHESIS": 1, "REJECTED": 2}
+
+
+def _dedup(findings: list) -> list:
+    """Collapse findings that repeat across scans/runs (same alert_name + url + param)
+    into one representative + a duplicate count. Prefer VALIDATED over HYPOTHESIS over
+    REJECTED so the surviving row is the most informative one."""
+    groups: dict = {}
+    for f in findings:
+        groups.setdefault((f.alert_name, f.url, f.param), []).append(f)
+    reps = []
+    for g in groups.values():
+        g.sort(key=lambda f: _STATUS_RANK.get(f.status.value if f.status else "HYPOTHESIS", 1))
+        reps.append((g[0], len(g)))
+    return reps
 
 
 def build_report_data(target: str, findings: list, chains: list,
                       steps_by_chain: dict, audits: list,
                       evidence_by_finding: dict | None = None) -> dict[str, Any]:
-    by_sev = Counter(f.risk.value if f.risk else "Informational" for f in findings)
-    by_owasp = Counter(f.owasp_category or "Unclassified" for f in findings)
-    by_tool = Counter(f.source_tool for f in findings)
-    by_status = Counter(f.status.value if f.status else "HYPOTHESIS" for f in findings)
+    raw_count = len(findings)
+    reps = _dedup(findings)
+    uniq = [r for r, _ in reps]
+    by_sev = Counter(f.risk.value if f.risk else "Informational" for f in uniq)
+    by_owasp = Counter(f.owasp_category or "Unclassified" for f in uniq)
+    by_tool = Counter(f.source_tool for f in uniq)
+    by_status = Counter(f.status.value if f.status else "HYPOTHESIS" for f in uniq)
 
     audit_summary = Counter((a.tool_name, a.result) for a in audits)
     evidence_by_finding = evidence_by_finding or {}
@@ -32,7 +50,9 @@ def build_report_data(target: str, findings: list, chains: list,
         "target": target,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "totals": {
-            "findings": len(findings),
+            "findings": len(uniq),
+            "raw_findings": raw_count,
+            "duplicates_collapsed": raw_count - len(uniq),
             "chains": len(chains),
             "by_severity": dict(by_sev),
             "by_owasp": dict(by_owasp),
@@ -47,11 +67,12 @@ def build_report_data(target: str, findings: list, chains: list,
                 "owasp": f.owasp_category, "alert_name": f.alert_name, "url": f.url,
                 "param": f.param, "status": f.status.value if f.status else None,
                 "confidence": f.confidence,
+                "duplicate_count": dup,
                 "evidence": f.raw_evidence,
                 # Reproducible proof (gap #4): curl + response snippet + integrity hash,
                 # captured by the validator. None when the finding was never re-observed.
                 "proof": evidence_by_finding.get(f.id),
-            } for f in findings
+            } for f, dup in reps
         ],
         "chains": [
             {
@@ -83,7 +104,10 @@ def render_markdown(data: dict) -> str:
 
     # Executive summary
     out.append("## 1. Executive Summary")
-    out.append(f"- **Findings:** {t['findings']}")
+    dup_note = (f"  _(deduplicated from {t['raw_findings']}; "
+                f"{t['duplicates_collapsed']} repeats collapsed)_"
+                if t.get("duplicates_collapsed") else "")
+    out.append(f"- **Findings:** {t['findings']}{dup_note}")
     out.append(f"- **Validated (evidence-backed):** {t.get('validated', 0)}  ·  "
                f"**Rejected (false positives):** {t.get('rejected', 0)}")
     sev_line = ", ".join(f"{s}: {t['by_severity'].get(s, 0)}" for s in SEV_ORDER
@@ -102,9 +126,12 @@ def render_markdown(data: dict) -> str:
         out.append("| ID | Tool | Severity | OWASP | Finding | URL | Status | Confidence |")
         out.append("|----|------|----------|-------|---------|-----|--------|------------|")
         for f in data["findings"]:
+            name = (f['alert_name'] or '')[:60]
+            if (f.get('duplicate_count') or 1) > 1:
+                name += f" (×{f['duplicate_count']})"
             out.append(
                 f"| {f['id']} | {f['tool']} | {f['severity'] or '-'} | "
-                f"{f['owasp'] or '-'} | {(f['alert_name'] or '')[:60]} | "
+                f"{f['owasp'] or '-'} | {name} | "
                 f"{(f['url'] or '')[:60]} | {f['status'] or '-'} | {f.get('confidence') or '-'} |"
             )
     else:

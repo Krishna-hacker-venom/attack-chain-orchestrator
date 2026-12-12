@@ -17,9 +17,42 @@ bulk of scanner noise: missing security headers, info-disclosure headers, cookie
 flags, and parameter reflection.
 """
 
+import hashlib
+import re
+import uuid
 from typing import Optional
+from urllib.parse import urlparse
 
 from app.services.evidence import capture_http
+
+# A "file exists" claim: a path with a sensitive/backup extension, or a nikto-style
+# "interesting backup/cert file found" message. These are the classic noise source on
+# SPA/framework targets that return a 200 catch-all for EVERY path.
+_FILE_EXT = re.compile(
+    r"\.(bak|old|orig|save|swp|tar|tgz|gz|bz2|lzma|zip|rar|7z|war|jar|jks|keystore|"
+    r"pem|cer|crt|key|p12|pfx|egg|alz|sql|db|sqlite|dump|log|git|svn|htpasswd|"
+    r"htaccess|env|ini|conf|config)$", re.I)
+_FILE_KW = ("backup", "cert file", "interesting file", "file found", "htpasswd",
+            "backup/cert")
+
+# Per-host "what does a definitely-nonexistent path return" baseline, computed once
+# per validation sweep. If a claimed file returns the SAME thing, it's the catch-all.
+_baseline_cache: dict = {}
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
+
+
+def _catch_all_baseline(url: str, headers, timeout):
+    p = urlparse(url)
+    if p.netloc in _baseline_cache:
+        return _baseline_cache[p.netloc]
+    probe = f"{p.scheme}://{p.netloc}/aco-nonexistent-{uuid.uuid4().hex[:12]}.doesnotexist"
+    _, r = capture_http(probe, headers=headers, timeout=timeout)
+    base = None if r is None else (r.status_code, _sha256(r.text or ""))
+    _baseline_cache[p.netloc] = base
+    return base
 
 # Security headers that SHOULD be present; the finding says one is missing. If it is
 # still absent on re-check the finding holds; if it is now present it was a false alarm.
@@ -168,6 +201,30 @@ def validate_finding(*, alert_name: str, url: str, param: Optional[str] = None,
         return _result("UNVERIFIED", f"param '{param}' did not reflect our marker; needs manual check",
                        "reflection", "unverified", ev)
 
-    # 8) Not an auto-checkable class — keep it a HYPOTHESIS for a human.
+    # 8) "File exists" claim — the big false-positive source. A SPA/framework that
+    #    serves a 200 catch-all for every path makes scanners think dozens of backup
+    #    files exist. Compare the claimed path to a known-nonexistent baseline.
+    path = urlparse(url).path or ""
+    if _FILE_EXT.search(path) or any(k in name_l for k in _FILE_KW):
+        ev, r = capture_http(url, headers=headers, timeout=timeout)
+        if r is None:
+            return _result("UNVERIFIED", "could not reach target", "resource", "unverified", ev)
+        status = r.status_code
+        ctype = (r.headers.get("content-type") or "").lower()
+        base = _catch_all_baseline(url, headers, timeout)
+        if status in (404, 410):
+            return _result("REJECTED", f"not present (HTTP {status})", "resource", "false-positive", ev)
+        if base and status == base[0] and _sha256(r.text or "") == base[1]:
+            return _result("REJECTED",
+                           "server returns an identical catch-all response for any path "
+                           "(SPA/framework fallback) — the file is not actually present",
+                           "resource:catch-all", "false-positive", ev)
+        if status == 200 and "text/html" not in ctype:
+            return _result("VALIDATED", f"distinct resource served ({ctype or 'non-HTML'}), "
+                           f"not the catch-all", "resource", "medium", ev)
+        return _result("UNVERIFIED", f"response (HTTP {status}) differs from catch-all but is "
+                       f"HTML — needs manual check", "resource", "unverified", ev)
+
+    # 9) Not an auto-checkable class — keep it a HYPOTHESIS for a human.
     return _result("UNVERIFIED", "no safe deterministic auto-check for this finding class",
                    "none", "unverified", None)

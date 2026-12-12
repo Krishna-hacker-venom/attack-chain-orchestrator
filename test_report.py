@@ -57,6 +57,25 @@ def test_sarif_carries_reproduction():
     assert props["response_sha256"] == "deadbeef0000"
 
 
+def test_dedup_collapses_repeats_and_prefers_validated():
+    # Same (alert_name, url, param) three times: 2 HYPOTHESIS + 1 VALIDATED.
+    findings = [
+        _finding(1, "Cross-Domain Misconfiguration", status="HYPOTHESIS", conf="unverified"),
+        _finding(2, "Cross-Domain Misconfiguration", status="VALIDATED", conf="medium"),
+        _finding(3, "Cross-Domain Misconfiguration", status="HYPOTHESIS", conf="unverified"),
+        _finding(4, "CSP Header Not Set", status="VALIDATED"),
+    ]
+    data = build_report_data("http://t", findings, [], [], [])
+    assert data["totals"]["findings"] == 2          # collapsed 4 -> 2 unique
+    assert data["totals"]["raw_findings"] == 4
+    assert data["totals"]["duplicates_collapsed"] == 2
+    cdm = next(f for f in data["findings"] if f["alert_name"] == "Cross-Domain Misconfiguration")
+    assert cdm["status"] == "VALIDATED"             # representative prefers VALIDATED
+    assert cdm["duplicate_count"] == 3
+    md = render_markdown(data)
+    assert "deduplicated from 4" in md and "(×3)" in md
+
+
 def test_report_without_evidence_still_works():
     # Back-compat: no evidence_by_finding arg at all.
     findings = [_finding(1, "Some Info", status="HYPOTHESIS", conf=None)]
