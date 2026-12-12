@@ -62,6 +62,11 @@ class Settings(BaseSettings):
     #   SAST_ALLOWED_ROOTS=/home/ubuntu/attack-chain-orchestrator,/home/ubuntu/some-repo
     sast_allowed_roots: str = ""
 
+    # Correlation engine CVE grounding: live NVD/OSV lookups by GENERIC tech token only
+    # (never the target). Set false in an offline environment — the correlation engine
+    # then still forms hypotheses, just without real CVE references.
+    cve_lookup_enabled: bool = True
+
     # --- Safety controls ---
     # SAFE_MODE on (default) => active/intrusive tools (ZAP active scan, nuclei,
     # nikto, sqlmap, xsstrike, masscan, nmap, NSE, IDOR, chain-execute, WAF

@@ -8,5 +8,5 @@ zap.log
 nohup.out
 # Generated engagement outputs (contain target-specific scan data)
 report.md
-report.sarif
+report.sarif*
 *.sarif
