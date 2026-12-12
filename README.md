@@ -10,7 +10,20 @@ Verified: ZAP scan → dedup → DB save → Groq AI chain generation, all succe
 - **OWASP ZAP** (port 8090) — spider + active scan engine
 - **PostgreSQL** — stores candidate findings
 - **Groq API** (`openai/gpt-oss-20b`) — generates attack chain suggestions from findings
-- **Target**: OWASP Juice Shop (localhost:3000, Docker) — authorized educational target only
+- **Target**: configurable per engagement (`ENGAGEMENT_SCOPE` / `ENGAGEMENT_TARGET`); OWASP Juice Shop on `localhost:3000` is the bundled authorized lab target
+
+## Quick start (new user)
+```bash
+./setup.sh          # creates .env from the template + AUTO-GENERATES SECRET_KEY + installs deps
+# then add ONE API key to .env:
+#   LLM_API_KEY=sk-...        (or GROQ_API_KEY=gsk_...)
+# and set your target/mode:   ENGAGEMENT_SCOPE=... , ENGAGEMENT_TARGET=... , SCAN_MODE=...
+./run.sh            # starts the API (http://127.0.0.1:8000), dashboard at /ui/
+```
+`SECRET_KEY` is generated for you (and regenerated on first run if still blank), so the
+only secret you supply is your LLM API key. Everything else in `.env` ships with working
+defaults. The dashboard follows `ENGAGEMENT_TARGET`/`ENGAGEMENT_SCOPE` — it is not tied to
+any one target.
 
 ## Prerequisites
 ```bash

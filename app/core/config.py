@@ -1,9 +1,12 @@
 from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
-    database_url: str
-    secret_key: str
-    
+    # Sensible dev default so a fresh clone starts after `./setup.sh` + Postgres.
+    database_url: str = "postgresql+asyncpg://chainuser:root@localhost:5432/attackchain"
+    # Left blank on purpose: auto-generated & persisted on first run (see below), so a
+    # new user never has to invent one — they only add an API key.
+    secret_key: str = ""
+
     # Sirf naam likhein, key nahi
     groq_api_key: str = ""
 
@@ -84,3 +87,33 @@ class Settings(BaseSettings):
         extra = "ignore"   # .env mein extra fields (jo Settings mein declare nahi) ignore karo
 
 settings = Settings()
+
+
+def _ensure_secret_key() -> None:
+    """Auto-generate a persistent SECRET_KEY on first run if none was supplied, so a
+    fresh clone works after the user only adds an API key. It is written back to .env
+    (which is gitignored) because SECRET_KEY HMAC-signs scope snapshots and must stay
+    stable across restarts — a per-run key would invalidate previously signed scopes.
+    If .env can't be written, the in-memory key still works for this process."""
+    if settings.secret_key:
+        return
+    import secrets as _secrets, re as _re
+    from pathlib import Path as _Path
+    key = _secrets.token_urlsafe(48)
+    settings.secret_key = key
+    try:
+        env_path = _Path(__file__).resolve().parents[2] / ".env"
+        if env_path.exists():
+            txt = env_path.read_text()
+            if _re.search(r"(?m)^SECRET_KEY=", txt):
+                txt = _re.sub(r"(?m)^SECRET_KEY=.*$", f"SECRET_KEY={key}", txt)
+            else:
+                txt = txt.rstrip("\n") + f"\nSECRET_KEY={key}\n"
+            env_path.write_text(txt)
+        else:
+            env_path.write_text(f"SECRET_KEY={key}\n")
+    except Exception:
+        pass
+
+
+_ensure_secret_key()
