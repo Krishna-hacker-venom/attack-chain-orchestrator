@@ -164,7 +164,7 @@ def describe() -> dict:
     """Human-readable snapshot of the active engagement rules (for /health etc.).
     Never leaks the auth header value — only whether one is set."""
     return {
-        "scope": settings.engagement_scope,
+        "scope": settings.engagement_scope or "* (unrestricted — no scope set)",
         "default_target": default_target() or None,
         "rps_cap": _rps() or None,
         "header": _header() or None,

@@ -87,6 +87,17 @@ are **not** implied — list each in-scope host explicitly. `GET /health` echoes
 active profile. **You** run scans against your authorized scope; respect the
 program's scope and rules at all times.
 
+**Unrestricted mode (no scope set).** If `ENGAGEMENT_SCOPE` is left blank/unset,
+`ScopeGuard` runs **unrestricted** — every target is allowed and no request is
+"out of scope. Access denied." This is for programs where nothing is out of scope,
+so you need not reconfigure a scope each time. It is explicit, not silent: `GET
+/health` reports `"scope": "*"` + `"scope_unrestricted": true`, and the API logs an
+`[scope] ... UNRESTRICTED mode` line at startup. `SAFE_MODE`, the `ENGAGEMENT_RPS`
+cap, and the detection-only (HYPOTHESIS) contract still apply independently. Set
+`ENGAGEMENT_SCOPE` to confine scanning to specific hosts. Covered by
+`test_scope_unrestricted.py`. Authorization remains **your** responsibility —
+only scan what you are permitted to.
+
 **Authenticated scanning.** Set `ENGAGEMENT_AUTH` to a `Cookie:`/`Authorization:`
 header and every outbound scan request carries it, so the tools test as the
 logged-in user. It is a secret — keep it in `.env`; `/health` reports only whether
@@ -159,6 +170,7 @@ export SEMGREP_BIN=~/.sast-venv/bin/semgrep
 | `/candidate-findings/{id}/validate` | PATCH | Mark a finding VALIDATED/REJECTED; a VALIDATED finding is promoted into `validated_findings` (idempotent; REJECTED retracts it) |
 | `/candidate-findings/manual` | POST | Log a manually-discovered finding |
 | `/validated-findings?target=<url>` | GET | The analyst-confirmed subset of findings (spec `validated_findings` table) |
+| `/correlate?target=<url>` | POST | **Correlation engine** — relate what recon observed into grounded, CVE-backed attack-path hypotheses: outdated components → the **real** CVEs that affected that exact tech+version (live NVD/OSV, generic token only — the target is never sent), and finding combinations → the attack they enable, citing the real finding IDs that imply it. The LLM only narrates; invented CVE ids are stripped. Each hypothesis persists as a `source_tool="correlation"` HYPOTHESIS and surfaces in its own section of `/report`. Also runs as a step inside `/orchestrate` |
 
 ### Attack surface (spec `attack_surfaces` table)
 | Endpoint | Method | Purpose |
@@ -211,7 +223,7 @@ export SEMGREP_BIN=~/.sast-venv/bin/semgrep
 ### Multi-agent orchestration
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/orchestrate?target=<url>` | POST | Run the full 6-agent roster (Recon → VulnAnalysis → ChainPlanner → Bypass → **PoC** → Report) against stored data for a target; persists any new chain and its PoC |
+| `/orchestrate?target=<url>` | POST | Run the full 7-agent roster (Recon → VulnAnalysis → **Correlation** → ChainPlanner → Bypass → **PoC** → Report) against stored data for a target; persists any new chain, its PoC, and grounded correlation hypotheses. The Correlation step is non-fatal — if the live CVE lookup is unreachable it degrades to SKIPPED rather than failing the engagement |
 
 ### Engagement / project management (spec Module 1)
 | Endpoint | Method | Purpose |
@@ -224,7 +236,7 @@ export SEMGREP_BIN=~/.sast-venv/bin/semgrep
 ### Reporting
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/report?target=<url>` | GET | Markdown (default), `&format=json`, or `&format=sarif` (SARIF 2.1.0 for CI/security tooling) report: findings + chains + evidence + audit trail for a target |
+| `/report?target=<url>` | GET | Markdown (default), `&format=json`, or `&format=sarif` (SARIF 2.1.0 for CI/security tooling) report: findings + **correlation (grounded, CVE-backed attack paths)** + chains + evidence + audit trail for a target. Correlation hypotheses are kept out of the raw-finding counts (they reference findings already counted) and shown in their own section; in SARIF they carry `properties.kind = "correlation"` with the real CVE ids and related finding ids |
 
 **Chain status roll-up:** a step is `PENDING → VALIDATED / REJECTED / FAILED`. When
 every step is `VALIDATED` the chain becomes `VALIDATED`; if any step is `FAILED`
@@ -246,7 +258,7 @@ the chain becomes `FAILED`; otherwise it stays `HYPOTHESIS`.
 | **Module 6 — Firewall/WAF Bypass Intelligence** | ✅ **wafw00f** fingerprinting (150+ WAFs) + builtin detector; `test_protection_boundary`; **adaptive bypass test** (evasion encodings); `suggest_bypass_technique`; SQLi WAF-bypass via sqlmap `--tamper`; XSS WAF-evasion via XSStrike |
 | **Module 7 — PoC Generator** | ✅ `generate_poc` / `validate_poc` / `store_poc` (`poc_scripts`) |
 | **Module 8 — Report Generator** | ✅ Markdown + JSON + SARIF 2.1.0 |
-| **§5.1 Multi-agent** | ✅ 6 agents: Recon, VulnAnalysis, ChainPlanner, Bypass, PoC, Report |
+| **§5.1 Multi-agent** | ✅ 7 agents: Recon, VulnAnalysis, Correlation, ChainPlanner, Bypass, PoC, Report |
 | **§5.2 Capability matrix** | ✅ MITRE 3-tier, injected into planner prompts |
 | **§5.3 RAG payload repository** | ✅ ChromaDB, offline embedding |
 | **§5.4 Hallucination control** | ✅ `GET /chains/{id}/hypothesis` emits the exact `ai_hypothesis` / `confidence` / `evidence_ids[]` / `validation_required` / `suggested_chain` contract |

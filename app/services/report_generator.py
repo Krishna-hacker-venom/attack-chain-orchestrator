@@ -18,6 +18,33 @@ SEV_ORDER = ["Critical", "High", "Medium", "Low", "Informational"]
 _STATUS_RANK = {"VALIDATED": 0, "HYPOTHESIS": 1, "REJECTED": 2}
 
 
+def _parse_correlation_evidence(ev: str) -> dict:
+    """Reconstruct a correlation hypothesis's structure from the single evidence string
+    that POST /correlate persisted. That writer joins with ' | ':
+        "<rationale> | real CVEs: <id> <url>; ... | related findings: 1,2,3"
+    so this reverses it into {rationale, cves:[{id,url}], related_ids:[int]}."""
+    text = ev or ""
+    parts = text.split(" | ")
+    rationale = parts[0].strip() if parts else text
+    cves: list = []
+    related: list = []
+    for seg in parts[1:]:
+        s = seg.strip()
+        if s.startswith("real CVEs:"):
+            for item in s[len("real CVEs:"):].split(";"):
+                item = item.strip()
+                if not item:
+                    continue
+                toks = item.split(None, 1)
+                cves.append({"id": toks[0], "url": toks[1].strip() if len(toks) > 1 else ""})
+        elif s.startswith("related findings:"):
+            for tok in s[len("related findings:"):].split(","):
+                tok = tok.strip()
+                if tok.isdigit():
+                    related.append(int(tok))
+    return {"rationale": rationale, "cves": cves, "related_ids": related}
+
+
 def _dedup(findings: list) -> list:
     """Collapse findings that repeat across scans/runs (same alert_name + url + param)
     into one representative + a duplicate count. Prefer VALIDATED over HYPOTHESIS over
@@ -35,6 +62,12 @@ def _dedup(findings: list) -> list:
 def build_report_data(target: str, findings: list, chains: list,
                       steps_by_chain: dict, audits: list,
                       evidence_by_finding: dict | None = None) -> dict[str, Any]:
+    # Correlation hypotheses are a derived, cross-finding layer: they reference findings
+    # that are already counted, so keep them OUT of the raw-finding counts/table and
+    # surface them in their own grounded, CVE-backed section instead of double-counting.
+    corr_rows = [f for f in findings if (f.source_tool or "") == "correlation"]
+    findings = [f for f in findings if (f.source_tool or "") != "correlation"]
+
     raw_count = len(findings)
     reps = _dedup(findings)
     uniq = [r for r, _ in reps]
@@ -45,6 +78,22 @@ def build_report_data(target: str, findings: list, chains: list,
 
     audit_summary = Counter((a.tool_name, a.result) for a in audits)
     evidence_by_finding = evidence_by_finding or {}
+
+    correlation = []
+    for f in corr_rows:
+        parsed = _parse_correlation_evidence(f.raw_evidence)
+        correlation.append({
+            "id": f.id,
+            "title": f.alert_name,
+            "severity": f.risk.value if f.risk else None,
+            "owasp": f.owasp_category,
+            "status": f.status.value if f.status else None,
+            "rationale": parsed["rationale"],
+            "cves": parsed["cves"],
+            "related_ids": parsed["related_ids"],
+        })
+    correlation.sort(key=lambda c: SEV_ORDER.index(c["severity"])
+                     if c["severity"] in SEV_ORDER else 99)
 
     return {
         "target": target,
@@ -60,6 +109,7 @@ def build_report_data(target: str, findings: list, chains: list,
             "by_status": dict(by_status),
             "validated": by_status.get("VALIDATED", 0),
             "rejected": by_status.get("REJECTED", 0),
+            "correlation_hypotheses": len(correlation),
         },
         "findings": [
             {
@@ -74,6 +124,7 @@ def build_report_data(target: str, findings: list, chains: list,
                 "proof": evidence_by_finding.get(f.id),
             } for f, dup in reps
         ],
+        "correlation": correlation,
         "chains": [
             {
                 "chain_id": c.chain_id, "objective": c.objective, "status": c.status.value,
@@ -118,6 +169,9 @@ def render_markdown(data: dict) -> str:
         for cat, n in sorted(t["by_owasp"].items(), key=lambda x: -x[1]):
             out.append(f"    - {cat}: {n}")
     out.append(f"- **Attack chains:** {t['chains']}")
+    if t.get("correlation_hypotheses"):
+        out.append(f"- **Correlation hypotheses (grounded attack paths):** "
+                   f"{t['correlation_hypotheses']}")
     out.append("")
 
     # Findings
@@ -138,8 +192,34 @@ def render_markdown(data: dict) -> str:
         out.append("_No findings stored for this target._")
     out.append("")
 
+    # Correlation — grounded, cross-finding attack-path intelligence
+    out.append("## 3. Correlation — Grounded Attack-Path Intelligence")
+    corr = data.get("correlation") or []
+    if corr:
+        out.append("_Cross-finding hypotheses relating what recon actually observed. "
+                   "Component CVEs are looked up live (NVD/OSV) and never invented; pattern "
+                   "hypotheses cite the real finding IDs that imply them. All remain "
+                   "HYPOTHESES pending human validation._")
+        out.append("")
+        for c in corr:
+            out.append(f"### {c['title']} — {c['severity'] or '-'} · {c['owasp'] or '-'}")
+            if c.get("rationale"):
+                out.append(c["rationale"])
+            if c.get("cves"):
+                out.append("- **Real CVEs:** " + ", ".join(
+                    f"[{cv['id']}]({cv['url']})" if cv.get("url") else cv["id"]
+                    for cv in c["cves"]))
+            if c.get("related_ids"):
+                out.append("- **Related findings:** "
+                           + ", ".join(f"#{i}" for i in c["related_ids"]))
+            out.append("")
+    else:
+        out.append("_No correlation hypotheses. Run `POST /correlate` (or `POST /orchestrate`) "
+                   "to relate recon + findings into grounded, CVE-backed attack paths._")
+        out.append("")
+
     # Chains
-    out.append("## 3. Attack Chains")
+    out.append("## 4. Attack Chains")
     if data["chains"]:
         for c in data["chains"]:
             out.append(f"### Chain `{c['chain_id'][:8]}` — {c['status']}")
@@ -162,7 +242,7 @@ def render_markdown(data: dict) -> str:
 
     # Evidence appendix — reproducible proof (gap #4). Findings that the validator
     # re-observed carry a curl repro + captured response; the rest show raw evidence.
-    out.append("## 4. Evidence")
+    out.append("## 5. Evidence")
     proven = [f for f in data["findings"] if f.get("proof")]
     if proven:
         out.append("_The findings below were re-observed non-destructively; each carries a "
@@ -199,7 +279,7 @@ def render_markdown(data: dict) -> str:
     out.append("")
 
     # Audit trail
-    out.append("## 5. Activity / Audit Trail")
+    out.append("## 6. Activity / Audit Trail")
     if data["audit_summary"]:
         out.append("| Tool | Result | Count |")
         out.append("|------|--------|-------|")
@@ -242,6 +322,24 @@ def render_sarif(data: dict) -> dict:
                            "reproduce": proof.get("curl"),
                            "response_status": proof.get("status"),
                            "response_sha256": proof.get("sha256")},
+        })
+    # Correlation hypotheses: grounded, CVE-backed attack paths for CI/security tooling.
+    for c in data.get("correlation", []):
+        msg = f"[correlation] {c.get('title')}"
+        if c.get("rationale"):
+            msg += f" — {c['rationale'][:200]}"
+        if c.get("cves"):
+            msg += " | CVEs: " + ", ".join(cv["id"] for cv in c["cves"])
+        results.append({
+            "ruleId": c.get("owasp") or "correlation",
+            "level": _SARIF_LEVEL.get(c.get("severity"), "note"),
+            "message": {"text": msg},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": data["target"]}}}],
+            "properties": {"kind": "correlation", "severity": c.get("severity"),
+                           "owasp": c.get("owasp"), "status": c.get("status"),
+                           "cves": [cv["id"] for cv in c.get("cves", [])],
+                           "related_finding_ids": c.get("related_ids", [])},
         })
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",

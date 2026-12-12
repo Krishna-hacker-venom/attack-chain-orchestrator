@@ -27,7 +27,10 @@ hdr "1. START API (fresh code)"
 if ! curl -s -m5 "$B/health" >/dev/null; then bad "API didn't start — see /tmp/full_run_runsh.log"; exit 1; fi
 TARGET="${1:-$(curl -s "$B/health" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("engagement",{}).get("default_target",""))' 2>/dev/null)}"
 TARGET="${TARGET:-http://localhost:3000}"
-PROFILE=$(curl -s "$B/health" | python3 -c 'import sys,json;d=json.load(sys.stdin).get("engagement",{});print(f"scope={d.get(\"scope\")} rps={d.get(\"rps_cap\")} mode={d.get(\"scan_mode\")} safe={d.get(\"safe_mode\")}")' 2>/dev/null)
+PROFILE=$(curl -s "$B/health" | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+e=d.get("engagement",{})
+print("scope=%s rps=%s mode=%s safe=%s" % (e.get("scope"), e.get("rps_cap"), d.get("scan_mode"), d.get("safe_mode")))' 2>/dev/null)
 ok "API up · target: $TARGET"
 ok "profile: $PROFILE"
 
@@ -41,9 +44,16 @@ post(){ # $1 label  $2 url
 
 # --- 2) Recon -------------------------------------------------------------
 hdr "2. RECON  (fingerprint · ports · asset map)"
+# Derive the host + sensible ports from $TARGET (NOT a hardcoded localhost) so recon
+# stays inside the configured scope for any target, local lab or remote.
+THOST=$(printf '%s' "$TARGET" | sed -E 's#^[a-z]+://##; s#/.*##; s#:.*##')
+case "$THOST" in
+  localhost|127.0.0.1) NPORTS="3000,8080,8090" ;;   # local lab (Juice Shop / ZAP)
+  *)                   NPORTS="80,443,8080,8443" ;;  # typical web target
+esac
 post "whatweb fingerprint" "$B/scan/whatweb?target=$TARGET" 60
-post "nmap port scan"      "$B/scan/nmap?target=localhost&ports=3000,8080,8090" 120
-post "attack-surface map"  "$B/attack-surfaces?target=$TARGET&ports=3000" 120
+post "nmap port scan"      "$B/scan/nmap?target=$THOST&ports=$NPORTS" 120
+post "attack-surface map"  "$B/attack-surfaces?target=$TARGET&ports=$NPORTS" 120
 
 # --- 3) Active web scan ---------------------------------------------------
 hdr "3. ACTIVE SCAN  (ZAP full · sqlmap detection)"

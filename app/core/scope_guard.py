@@ -13,9 +13,16 @@ class ScopeGuard:
         - IP/CIDR: "10.0.0.0/24"
         - Hostname: "localhost", "example.com"
         - URL: "http://localhost:3000"
+
+        Agar allowed_targets KHAALI hai (koi scope define nahi) to guard
+        *unrestricted* mode mein chala jaata hai: har target allowed. Yeh deliberate
+        hai — kuch programs mein kuch bhi out-of-scope nahi hota, to baar-baar scope
+        configure karne ki zaroorat na pade. SAFE_MODE, rate-cap aur detection-only
+        contract tab bhi alag se apply hote hain.
         """
         self.allowed_networks = []
         self.allowed_hostnames = set()
+        self.unrestricted = not [t for t in (allowed_targets or []) if str(t).strip()]
 
         for target in allowed_targets:
             # Pehle URL se host nikaalo agar scheme present hai
@@ -36,6 +43,11 @@ class ScopeGuard:
         return target.split(":")[0].split("/")[0]
 
     def is_allowed(self, target: str) -> bool:
+        # 0. Unrestricted mode (no scope configured): sab allowed. Jab koi scope hi
+        #    nahi, to kuch bhi "out of scope" nahi hota.
+        if self.unrestricted:
+            return True
+
         host = self._extract_host(target)
 
         # 1. Hostname direct match (allowlist mein "localhost" hai)
@@ -123,7 +135,8 @@ def _default_guard() -> "ScopeGuard":
         targets = [t.strip() for t in (settings.engagement_scope or "").split(",") if t.strip()]
     except Exception:
         targets = []
-    return ScopeGuard(targets or ["127.0.0.1/32", "localhost"])
+    # Empty -> ScopeGuard runs unrestricted (no scope defined = nothing out of scope).
+    return ScopeGuard(targets)
 
 
 def scope_redirect_hook(guard: "ScopeGuard | None" = None):

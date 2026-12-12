@@ -30,12 +30,14 @@ class Settings(BaseSettings):
     zap_api_key: str = ""
 
     # --- Engagement profile (authorized testing scope + program rules) ---
-    # ScopeGuard inhi hosts/CIDRs tak execution limit karta hai. Default: local lab.
-    # Ek authorized bug-bounty program ke liye .env mein set karo, e.g.:
+    # ScopeGuard inhi hosts/CIDRs tak execution limit karta hai. Default: KHAALI =
+    # UNRESTRICTED (har target allowed) — programs jahan kuch bhi out-of-scope nahi
+    # hota, wahaan scope configure karne ki zaroorat nahi. Confine karne ke liye .env
+    # mein set karo, e.g.:
     #   ENGAGEMENT_SCOPE=app.aikido.dev
     #   ENGAGEMENT_RPS=5
     #   ENGAGEMENT_HEADER=X-Intigriti: your-username
-    engagement_scope: str = "127.0.0.1/32,localhost"
+    engagement_scope: str = ""
     # Primary target URL the dashboard (/ui) and engage flow default to. OPTIONAL —
     # if blank it is derived from the first ENGAGEMENT_SCOPE entry (bare host ->
     # https://host). Set it when the host needs a specific scheme/port/path, e.g.

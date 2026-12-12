@@ -6,7 +6,7 @@ call, work is split across named, single-responsibility agents coordinated by an
 Orchestrator. Each agent wraps an existing capability and reports its own status,
 so a full engagement runs as a transparent pipeline.
 
-Agents: Recon -> VulnAnalysis -> ChainPlanner -> (Bypass / PoC / Report helpers).
+Agents: Recon -> VulnAnalysis -> Correlation -> ChainPlanner -> (Bypass / PoC / Report).
 The agents are thin and deterministic where possible; DB persistence stays in the
 API route that drives them.
 """
@@ -52,6 +52,27 @@ class VulnAnalysisAgent:
                     and getattr(f.risk, "value", "") == "High"))
         return AgentResult(self.name, self.role, "OK",
                            f"{len(findings)} findings ({highs} High)", findings)
+
+
+class CorrelationAgent:
+    name, role = ("CorrelationAgent",
+                  "Relate recon + findings into grounded, CVE-backed attack-path hypotheses")
+
+    def run(self, corr: Optional[dict]) -> AgentResult:
+        # The route computes correlation (DB + live CVE lookup) and passes the result
+        # dict, or None if that step was unreachable — mirrors how ReportAgent formats
+        # totals the route assembled.
+        if not corr:
+            return AgentResult(self.name, self.role, "SKIPPED",
+                               "correlation unavailable (CVE lookup offline?)", None)
+        hyps = corr.get("hypotheses") or []
+        if not hyps:
+            return AgentResult(self.name, self.role, "SKIPPED",
+                               "no grounded hypotheses from current recon + findings", corr)
+        ncve = sum(1 for h in hyps if h.get("cves"))
+        return AgentResult(self.name, self.role, "OK",
+                           f"{len(hyps)} hypotheses ({ncve} CVE-backed) across "
+                           f"{corr.get('cve_components', 0)} outdated component(s)", corr)
 
 
 class ChainPlannerAgent:
@@ -112,8 +133,8 @@ class ReportAgent:
 class Orchestrator:
     """Coordinates the agent roster for a scoped engagement."""
 
-    ROSTER = [ReconAgent, VulnAnalysisAgent, ChainPlannerAgent, BypassAgent,
-              PoCAgent, ReportAgent]
+    ROSTER = [ReconAgent, VulnAnalysisAgent, CorrelationAgent, ChainPlannerAgent,
+              BypassAgent, PoCAgent, ReportAgent]
 
     @staticmethod
     def roster() -> list[dict]:

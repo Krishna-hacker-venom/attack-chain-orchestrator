@@ -76,6 +76,62 @@ def test_dedup_collapses_repeats_and_prefers_validated():
     assert "deduplicated from 4" in md and "(×3)" in md
 
 
+_CORR_EV = ("A permissive CORS policy combined with a missing CSP lets an injected "
+            "script exfiltrate data. | real CVEs: CVE-2020-11022 https://osv.dev/x; "
+            "CVE-2019-11358 https://nvd.nist.gov/vuln/CVE-2019-11358 | "
+            "related findings: 1,2")
+
+
+def test_correlation_split_out_of_raw_findings():
+    # A correlation hypothesis must NOT inflate the raw-finding counts/table; it lives
+    # in its own grounded section instead.
+    findings = [
+        _finding(1, "Cross-Domain Misconfiguration", tool="zap"),
+        _finding(2, "CSP Header Not Set", tool="zap"),
+        _finding(99, "Client-side script injection -> cross-origin data exfiltration",
+                 tool="correlation", sev="High", status="HYPOTHESIS",
+                 owasp="A05:2021 - Security Misconfiguration", raw=_CORR_EV),
+    ]
+    data = build_report_data("http://t", findings, [], {}, [])
+    assert data["totals"]["findings"] == 2              # the 2 scanner findings only
+    assert data["totals"]["correlation_hypotheses"] == 1
+    assert all(f["id"] != 99 for f in data["findings"])  # not in the main table
+    c = data["correlation"][0]
+    assert c["id"] == 99 and c["severity"] == "High"
+    assert [cv["id"] for cv in c["cves"]] == ["CVE-2020-11022", "CVE-2019-11358"]
+    assert c["cves"][0]["url"] == "https://osv.dev/x"
+    assert c["related_ids"] == [1, 2]
+
+
+def test_correlation_renders_in_markdown_and_sarif():
+    findings = [_finding(99, "Outdated component: jquery 1.12.0", tool="correlation",
+                         sev="High", status="HYPOTHESIS",
+                         owasp="A06:2021 - Vulnerable and Outdated Components", raw=_CORR_EV)]
+    data = build_report_data("http://t", findings, [], {}, [])
+    md = render_markdown(data)
+    assert "## 3. Correlation — Grounded Attack-Path Intelligence" in md
+    assert "## 4. Attack Chains" in md                   # sections renumbered
+    assert "[CVE-2020-11022](https://osv.dev/x)" in md    # real CVE linked
+    assert "Related findings:** #1, #2" in md
+    assert "Correlation hypotheses (grounded attack paths):** 1" in md
+    sarif = render_sarif(data)
+    corr = [r for r in sarif["runs"][0]["results"]
+            if r["properties"].get("kind") == "correlation"]
+    assert len(corr) == 1
+    assert corr[0]["properties"]["cves"] == ["CVE-2020-11022", "CVE-2019-11358"]
+    assert corr[0]["level"] == "error"                   # High -> error
+
+
+def test_empty_correlation_shows_prompt_and_no_sarif_noise():
+    data = build_report_data("http://t", [_finding(1, "CSP Header Not Set")], [], {}, [])
+    assert data["correlation"] == []
+    md = render_markdown(data)
+    assert "No correlation hypotheses" in md
+    sarif = render_sarif(data)
+    assert not any(r["properties"].get("kind") == "correlation"
+                   for r in sarif["runs"][0]["results"])
+
+
 def test_report_without_evidence_still_works():
     # Back-compat: no evidence_by_finding arg at all.
     findings = [_finding(1, "Some Info", status="HYPOTHESIS", conf=None)]

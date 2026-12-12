@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Request
 from fastapi.responses import PlainTextResponse, JSONResponse
@@ -120,9 +121,15 @@ async def safety_gate(request: Request, call_next):
     return await call_next(request)
 
 # Engagement scope comes from config (ENGAGEMENT_SCOPE), defaulting to the local lab.
-TEST_SCOPE = [s.strip() for s in settings.engagement_scope.split(",") if s.strip()] \
-    or ["127.0.0.1/32", "localhost"]
+TEST_SCOPE = [s.strip() for s in settings.engagement_scope.split(",") if s.strip()]
+# Empty ENGAGEMENT_SCOPE -> ScopeGuard runs UNRESTRICTED (every target allowed). This
+# is deliberate: for programs where nothing is out of scope, you need not configure a
+# scope at all. Set ENGAGEMENT_SCOPE to confine scanning. SAFE_MODE / rate-cap /
+# detection-only contract still apply independently.
 scope_guard = ScopeGuard(TEST_SCOPE)
+if scope_guard.unrestricted:
+    print("[scope] ENGAGEMENT_SCOPE is empty -> UNRESTRICTED mode: all targets allowed. "
+          "Set ENGAGEMENT_SCOPE to confine scanning.", file=sys.stderr)
 rate_limiter = RateLimiter(max_calls=10, window_seconds=60)
 scan_window = ScanWindowGuard(0, 24)  # 24x7 by default
 nmap = NmapAdapter(scope_guard)
@@ -160,7 +167,9 @@ async def _guard(db: "AsyncSession", tool: str, target: str) -> None:
 @app.get("/health")
 async def health():
     from app.core.engagement import describe
-    return {"status": "ok", "engagement": describe(), "scope": TEST_SCOPE,
+    return {"status": "ok", "engagement": describe(),
+            "scope": TEST_SCOPE or "*",
+            "scope_unrestricted": scope_guard.unrestricted,
             "scan_mode": _scan_mode(),
             "safe_mode": settings.safe_mode,
             "api_token_required": bool(settings.api_token)}
@@ -417,15 +426,13 @@ async def validate_target_findings(target: str, limit: int = 100,
     return {"target": target, "checked": len(rows), **summary, "results": results}
 
 
-@app.post("/correlate")
-async def correlate_target(target: str, limit: int = 150,
-                           db: AsyncSession = Depends(get_db)):
-    """Correlation engine: relate what recon observed into grounded vuln hypotheses.
-    Each is tied to a REAL example — the actual CVEs for a detected outdated component
-    (live NVD/OSV, generic token only, target never sent), or the real findings that
-    imply an attack. The LLM only narrates; invented CVE ids are stripped. Every
-    hypothesis is stored as a HYPOTHESIS so it flows into validate -> report."""
-    await _guard(db, "correlate", target)
+async def _run_correlation(db: AsyncSession, target: str, limit: int = 150) -> dict:
+    """Core correlation engine, shared by POST /correlate and POST /orchestrate.
+    Fingerprints tech -> looks up REAL CVEs per component (generic token only; the
+    target is NEVER sent to the CVE source) -> relates the target's real findings ->
+    grounded HYPOTHESES, persisted idempotently as source_tool='correlation' so they
+    flow into validate -> report. Returns the result dict. Does NOT scope/rate gate —
+    each caller gates before invoking it."""
     from app.services.fingerprint import fingerprint_tech
     from app.services import cve_lookup
     from app.services.correlation import correlate as run_correlate
@@ -494,6 +501,18 @@ async def correlate_target(target: str, limit: int = 150,
     await db.commit()
     return {"target": target, "components": components, "cve_components": len(cve_map),
             "hypotheses": result["hypotheses"], "narrative": result["narrative"]}
+
+
+@app.post("/correlate")
+async def correlate_target(target: str, limit: int = 150,
+                           db: AsyncSession = Depends(get_db)):
+    """Correlation engine: relate what recon observed into grounded vuln hypotheses.
+    Each is tied to a REAL example — the actual CVEs for a detected outdated component
+    (live NVD/OSV, generic token only, target never sent), or the real findings that
+    imply an attack. The LLM only narrates; invented CVE ids are stripped. Every
+    hypothesis is stored as a HYPOTHESIS so it flows into validate -> report."""
+    await _guard(db, "correlate", target)
+    return await _run_correlation(db, target, limit=limit)
 
 
 @app.get("/validated-findings")
@@ -1942,8 +1961,8 @@ async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
     except Exception as e:
         raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
 
-    from app.services.agents import (ReconAgent, VulnAnalysisAgent, ChainPlannerAgent,
-                                      BypassAgent, PoCAgent, ReportAgent)
+    from app.services.agents import (ReconAgent, VulnAnalysisAgent, CorrelationAgent,
+                                      ChainPlannerAgent, BypassAgent, PoCAgent, ReportAgent)
     from app.tools.httpx_adapter import HttpxAdapter
 
     t0 = _time.time()
@@ -1956,6 +1975,17 @@ async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
         select(CandidateFinding).where(CandidateFinding.target.like(f"{target}%"))
     )).scalars().all()
     results.append(VulnAnalysisAgent().run(findings))
+
+    # Correlation engine: relate recon + the real findings into grounded, CVE-backed
+    # attack-path hypotheses (persisted as source_tool='correlation' for /report). Kept
+    # non-fatal — if the live CVE lookup is unreachable the step degrades to SKIPPED
+    # rather than failing the whole engagement.
+    corr_result = None
+    try:
+        corr_result = await _run_correlation(db, target)
+    except Exception as _e:
+        print(f"[orchestrate] correlation step skipped: {_e}", file=sys.stderr)
+    results.append(CorrelationAgent().run(corr_result))
 
     web_input = [{"risk": f.risk.value if f.risk else "Informational",
                   "alert_name": f.alert_name, "param": f.param, "url": f.url}
