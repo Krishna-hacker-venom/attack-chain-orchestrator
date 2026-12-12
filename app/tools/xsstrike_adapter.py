@@ -44,16 +44,10 @@ class XsstrikeAdapter:
         # confirmed vector is already printed to stdout, which we capture and parse.
         cmd = [sys.executable, XSSTRIKE_PATH, "-u", target,
                "--skip-dom", "--timeout", "10", "-l", str(level)]
-        # Honour the engagement rate cap: XSStrike `-d` is an inter-request delay (s).
-        try:
-            from app.core.config import settings as _s
-            rps = int(_s.engagement_rps or 0)
-            if rps > 0:
-                cmd += ["-d", str(round(1.0 / rps, 3))]
-        except Exception:
-            pass
-        # Identification + authenticated-session headers (if configured), so XSStrike
-        # tests as the logged-in user and carries the program's identity header.
+        # The engagement rate cap (-d inter-request delay) AND the identification/
+        # authenticated-session headers both come from xsstrike_flags() — the single
+        # source of truth in app.core.engagement — so XSStrike stays within the
+        # program's req/s and tests as the logged-in user.
         try:
             from app.core.engagement import xsstrike_flags
             cmd += xsstrike_flags()

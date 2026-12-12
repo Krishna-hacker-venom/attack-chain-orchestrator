@@ -10,6 +10,8 @@ When the profile is unset (local lab defaults), these return empty lists and the
 adapters behave exactly as before.
 """
 
+import time as _time
+
 from app.core.config import settings
 
 
@@ -49,6 +51,28 @@ def _rps() -> int:
         return 0
 
 
+class Pacer:
+    """Proactive inter-request pacer for the python-httpx probes (WAF evasion,
+    IDOR) — the counterpart to the `-rate-limit` flags the CLI tools get. It blocks
+    just enough between calls to keep the outbound request rate at or below the
+    engagement RPS cap, so probing stays low-and-slow inside the program's limit
+    instead of bursting and tripping a rate/reputation ban. No-op when no cap is
+    configured (local lab). Not thread-safe: use one Pacer per probe run."""
+
+    def __init__(self, rps: int | None = None):
+        cap = _rps() if rps is None else rps
+        self.min_interval = (1.0 / cap) if cap and cap > 0 else 0.0
+        self._last = 0.0
+
+    def wait(self) -> None:
+        if self.min_interval <= 0:
+            return
+        remaining = self.min_interval - (_time.monotonic() - self._last)
+        if remaining > 0:
+            _time.sleep(remaining)
+        self._last = _time.monotonic()
+
+
 def nuclei_flags() -> list[str]:
     flags: list[str] = []
     if _rps() > 0:
@@ -80,14 +104,38 @@ def sqlmap_flags() -> list[str]:
 
 
 def xsstrike_flags() -> list[str]:
-    """XSStrike `--headers` takes one raw header string (newline-separated)."""
+    """XSStrike flags: an inter-request delay honouring the engagement rate cap
+    (`-d`, seconds) plus `--headers` (one raw newline-separated header string).
+    Rate-cap handling lives HERE, the single source of truth — adapters must not
+    re-derive it inline."""
+    flags: list[str] = []
+    if _rps() > 0:
+        flags += ["-d", str(round(1.0 / _rps(), 3))]
     lines = header_lines()
-    return ["--headers", "\n".join(lines)] if lines else []
+    if lines:
+        flags += ["--headers", "\n".join(lines)]
+    return flags
 
 
 def katana_flags() -> list[str]:
-    """Katana takes a repeatable `-H "Name: value"`."""
+    """Katana flags: the engagement rate cap (`-rate-limit`, req/s) plus a
+    repeatable `-H "Name: value"`. Rate-cap handling lives HERE, the single source
+    of truth — adapters must not re-derive it inline."""
     flags: list[str] = []
+    if _rps() > 0:
+        flags += ["-rate-limit", str(_rps())]
+    for line in header_lines():
+        flags += ["-H", line]
+    return flags
+
+
+def schemathesis_flags() -> list[str]:
+    """Schemathesis flags: the engagement rate cap (`--rate-limit <n>/s`) plus
+    repeatable `-H` headers for authenticated API testing. Rate-cap handling lives
+    HERE, the single source of truth — the adapter must not re-derive it inline."""
+    flags: list[str] = []
+    if _rps() > 0:
+        flags += ["--rate-limit", f"{_rps()}/s"]
     for line in header_lines():
         flags += ["-H", line]
     return flags

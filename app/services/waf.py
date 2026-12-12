@@ -199,11 +199,19 @@ class BackoffGuard:
 
 
 def _governed_send(target: str, payload: str, inject: str, param: str,
-                   timeout: int, guard: Optional["BackoffGuard"], benign: bool = False):
+                   timeout: int, guard: Optional["BackoffGuard"], benign: bool = False,
+                   pacer=None):
     """Send a probe through the backoff guard. Returns (response_or_None, ok).
-    ok is False when the guard has tripped and no request was sent / should follow."""
+    ok is False when the guard has tripped and no request was sent / should follow.
+
+    `pacer` (an engagement.Pacer) proactively throttles to the program's RPS cap
+    BEFORE each request, so the evasion sweep stays low-and-slow within scope rather
+    than bursting — the counterpart to the -rate-limit flags the CLI tools carry.
+    The BackoffGuard remains the reactive safety net (429 Retry-After, ban streak)."""
     if guard is not None and guard.tripped:
         return None, False
+    if pacer is not None:
+        pacer.wait()
     r = _send_probe(target, payload, inject, param, timeout)
     ok = True if guard is None else guard.note(r.status_code, dict(r.headers), benign=benign)
     return r, ok
@@ -354,13 +362,18 @@ def adaptive_boundary_test(target: str, param: Optional[str] = None,
     p = param or _PROBE_PARAM
     points = ["query", "path"] if inject == "both" else [inject]
     guard = BackoffGuard()
+    # Proactively pace every probe to the engagement RPS cap (no-op in local lab),
+    # so the sweep never bursts past the program's limit. Reactive backoff below
+    # still handles a WAF that bans anyway.
+    from app.core.engagement import Pacer
+    pacer = Pacer()
 
     # Benign baselines up front. A baseline that is itself blocked means the IP is
     # already banned -> the guard trips and we abort before sending any payloads.
     baselines = {}
     for pt in points:
         try:
-            r, _ = _governed_send(target, "aco-baseline-123", pt, p, timeout, guard, benign=True)
+            r, _ = _governed_send(target, "aco-baseline-123", pt, p, timeout, guard, benign=True, pacer=pacer)
             baselines[pt] = r.status_code if r is not None else None
         except Exception:
             baselines[pt] = None
@@ -382,7 +395,7 @@ def adaptive_boundary_test(target: str, param: Optional[str] = None,
                 break
             base_blocked = baselines.get(pt) in _BLOCK_CODES
             try:
-                raw, ok = _governed_send(target, probe, pt, p, timeout, guard)
+                raw, ok = _governed_send(target, probe, pt, p, timeout, guard, pacer=pacer)
                 if raw is None:
                     aborted = True
                     break
@@ -408,7 +421,7 @@ def adaptive_boundary_test(target: str, param: Optional[str] = None,
                     break
                 try:
                     payload = transform(probe)
-                    r, ok = _governed_send(target, payload, pt, p, timeout, guard)
+                    r, ok = _governed_send(target, payload, pt, p, timeout, guard, pacer=pacer)
                     if r is None:
                         aborted = True
                         break
@@ -433,7 +446,7 @@ def adaptive_boundary_test(target: str, param: Optional[str] = None,
         # mid-run. If a harmless request is now blocked, the guard trips and we stop.
         if not guard.tripped and points:
             try:
-                _governed_send(target, "aco-recheck-ok", points[0], p, timeout, guard, benign=True)
+                _governed_send(target, "aco-recheck-ok", points[0], p, timeout, guard, benign=True, pacer=pacer)
             except Exception:
                 pass
 

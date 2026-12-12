@@ -11,7 +11,6 @@ from typing import List, Dict
 
 from app.core.scope_guard import ScopeGuard
 from app.core.docker_sandbox import DockerSandbox
-from app.core.config import settings
 
 
 class KatanaAdapter:
@@ -26,14 +25,9 @@ class KatanaAdapter:
         self.scope_guard.validate_or_raise(target)
         args = ["-u", target, "-jsonl", "-silent", "-d", str(depth),
                 "-timeout", "10", "-no-color"]
-        try:
-            rps = int(settings.engagement_rps or 0)
-        except (TypeError, ValueError):
-            rps = 0
-        if rps > 0:
-            args += ["-rate-limit", str(rps)]
-        # Crawl as the authenticated user (+ identification header) when configured,
-        # so the crawler reaches post-login endpoints.
+        # Engagement rate cap (-rate-limit) AND identification/auth headers both come
+        # from katana_flags() — the single source of truth in app.core.engagement — so
+        # the crawler stays within the program's req/s and reaches post-login endpoints.
         from app.core.engagement import katana_flags
         args += katana_flags()
         result = self.sandbox.run(args)

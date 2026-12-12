@@ -52,10 +52,12 @@ class SchemathesisAdapter:
                "--hypothesis-deadline", "5000"]
         if base_url:
             cmd += ["--base-url", base_url]
-        # Authenticated API testing (+ identification header) when configured.
-        from app.core.engagement import header_lines
-        for line in header_lines():
-            cmd += ["-H", line]
+        # Engagement rate cap (--rate-limit <n>/s) AND identification/auth headers
+        # both come from schemathesis_flags() — the single source of truth in
+        # app.core.engagement — so property-based fuzzing stays within the program's
+        # req/s instead of hammering the API at the default worker rate.
+        from app.core.engagement import schemathesis_flags
+        cmd += schemathesis_flags()
         try:
             res = subprocess.run(cmd, capture_output=True, text=True,
                                  timeout=self.timeout, check=False)
