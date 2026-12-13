@@ -2,11 +2,16 @@
 Hermetic tests for ZapAdapter.run_scan — progress callbacks + active on/off.
 No network / no ZAP daemon: the HTTP layer (_get) is stubbed.
 """
-from app.services.zap_adapter import ZapAdapter
+import pytest
+
+from app.services.zap_adapter import ZapAdapter, host_in_zap_sites, _norm_authority
 
 
-def _make_adapter(ascan_steps=(0, 50, 100), spider_steps=(0, 100), urls=3):
-    """Build an adapter whose _get() simulates a ZAP daemon."""
+def _make_adapter(ascan_steps=(0, 50, 100), spider_steps=(0, 100), urls=3,
+                  sites=("http://t",)):
+    """Build an adapter whose _get() simulates a ZAP daemon.
+    `sites` is what core/view/sites returns — set it empty to simulate ZAP spidering
+    without persisting (the corrupt-session / unreachable case)."""
     a = ZapAdapter()
     state = {"spider": list(spider_steps), "ascan": list(ascan_steps)}
 
@@ -18,6 +23,8 @@ def _make_adapter(ascan_steps=(0, 50, 100), spider_steps=(0, 100), urls=3):
             if len(state["spider"]) > 1:
                 state["spider"].pop(0)
             return {"status": str(v)}
+        if endpoint == "core/view/sites":
+            return {"sites": list(sites)}
         if endpoint == "spider/view/results":
             return {"results": [{"url": f"u{i}"} for i in range(urls)]}
         if endpoint == "ascan/action/scan":
@@ -95,6 +102,40 @@ def test_get_alerts_pages_through_large_result_set():
     alerts = a.get_alerts("http://t/", page=500)
     assert len(alerts) == 1250                      # every page collected
     assert calls == [(0, 500), (500, 500), (1000, 500)]  # paged, then stopped
+
+
+def test_host_in_zap_sites_matches_default_ports_and_scheme():
+    sites = ["http://demo.testfire.net", "http://localhost:3000", "https://localhost"]
+    assert host_in_zap_sites(sites, "http://demo.testfire.net/")       # trailing slash ok
+    assert host_in_zap_sites(sites, "http://demo.testfire.net:80/x")   # explicit default port ok
+    assert host_in_zap_sites(sites, "http://localhost:3000")           # host:port match
+    assert host_in_zap_sites(sites, "https://localhost/")              # https default 443
+    assert not host_in_zap_sites(sites, "http://zero.webappsecurity.com/")  # absent host
+    assert not host_in_zap_sites([], "http://anything/")               # empty tree
+    assert _norm_authority("http://H.Example.COM/") == "h.example.com:80"   # lowercased
+
+
+def test_run_scan_raises_clearly_when_host_not_persisted():
+    """The real-world bug: ZAP spider 'finds' seed URLs but persists NOTHING (corrupt
+    session DB), so the host never enters the Sites tree. The old code proceeded to the
+    active scan and died with a cryptic 400 URL_NOT_FOUND. Now it must fail loudly with
+    the real cause BEFORE the active scan."""
+    a = _make_adapter(urls=3, sites=())   # spider found 3 URLs, but Sites tree is empty
+    seen = []
+    with pytest.raises(RuntimeError) as ei:
+        a.run_scan("http://zero.webappsecurity.com/", active=True, poll_interval=0,
+                   on_progress=lambda ph, pct, ex: seen.append((ph, pct)))
+    msg = str(ei.value)
+    assert "0 persisted messages" in msg
+    assert "RowInputBinary" in msg          # points the operator at the real log signal
+    assert ("active_scan", 0) not in seen    # never started the active scan
+
+
+def test_run_scan_proceeds_when_host_is_persisted():
+    """Guard must NOT block the normal case where ZAP did record the target."""
+    a = _make_adapter(sites=("http://zero.webappsecurity.com",))
+    findings = a.run_scan("http://zero.webappsecurity.com/", active=True, poll_interval=0)
+    assert isinstance(findings, list) and len(findings) == 1
 
 
 def test_get_alerts_retries_transient_timeout():

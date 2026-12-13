@@ -342,8 +342,15 @@ async def run_zap_scan_pipeline(scan_id: str, target: str, active: bool = True):
 
 
 @app.get("/candidate-findings")
-async def list_candidate_findings(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(CandidateFinding))
+async def list_candidate_findings(target: str | None = None,
+                                  db: AsyncSession = Depends(get_db)):
+    """List candidate findings. `target` (optional) filters to one engagement target;
+    matched tolerant of a trailing slash so http://host and http://host/ both work."""
+    stmt = select(CandidateFinding)
+    if target:
+        bare = target.rstrip("/")
+        stmt = stmt.where(CandidateFinding.target.in_([target, bare, bare + "/"]))
+    result = await db.execute(stmt)
     return result.scalars().all()
 
 from pydantic import BaseModel

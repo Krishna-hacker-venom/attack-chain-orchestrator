@@ -11,9 +11,33 @@ import os
 import time
 import requests
 from typing import List, Dict, Any
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 load_dotenv()
+
+
+def _norm_authority(url: str) -> str:
+    """PURE: scheme-aware host:port for comparing a URL against ZAP's Sites tree.
+    Default ports are resolved (http->80, https->443) so 'http://h' and 'http://h:80'
+    compare equal. Returns '' if no host can be parsed."""
+    p = urlparse(url if "://" in url else "http://" + url)
+    host = (p.hostname or "").lower()
+    if not host:
+        return ""
+    port = p.port or (443 if p.scheme == "https" else 80)
+    return f"{host}:{port}"
+
+
+def host_in_zap_sites(sites: List[str], target_url: str) -> bool:
+    """PURE: True iff ZAP's Sites tree (core/view/sites) contains the target's host:port.
+    ZAP only lists a site here once it has PERSISTED at least one HTTP message for it, so
+    this is the authoritative 'did ZAP actually record the target' check — unlike the
+    spider's crawl-queue count, which reports seed URLs even when persistence failed."""
+    want = _norm_authority(target_url)
+    if not want:
+        return False
+    return any(_norm_authority(s) == want for s in sites)
 
 
 class ZapAdapter:
@@ -160,6 +184,25 @@ class ZapAdapter:
             raise RuntimeError(
                 "Spider ne 0 URLs discover kiye — target unreachable (EC2 se), galat "
                 "http/https scheme, ya DNS resolve na hona ho sakta hai. Pehle curl karke verify karo.")
+
+        # Authoritative reachability check: the spider's crawl-queue count (urls_found)
+        # includes seed URLs even when ZAP FAILED TO PERSIST them, so it can read >0 while
+        # ZAP actually recorded nothing. A URL only appears in core/view/sites once ZAP has
+        # persisted a message for it — so if the host is absent here, active scan would 400
+        # with URL_NOT_FOUND and any passive alerts would be empty. Fail loudly with the real
+        # cause instead. (Seen in the wild: ZAP's HSQLDB session DB grows huge / corrupts after
+        # a long-running daemon -> "IO error: RowInputBinary ... EOFException" in zap.log ->
+        # every persist fails -> restart ZAP with a fresh session.)
+        sites = self._get("core/view/sites").get("sites", [])
+        if not host_in_zap_sites(sites, target_url):
+            raise RuntimeError(
+                f"ZAP spider ran but recorded 0 persisted messages for {target_url} "
+                f"(host absent from ZAP's Sites tree, though the crawl queue listed "
+                f"{urls_found} seed URL(s)). ZAP could not reach OR could not persist the "
+                f"target. Most common cause: a corrupt/oversized ZAP session database — check "
+                f"~/.ZAP/zap.log for 'IO error: RowInputBinary' / 'EOFException' and the size "
+                f"of ~/.ZAP/session/*.data, then restart ZAP with a FRESH session and retry. "
+                f"(Recon reaching the target does NOT prove ZAP can persist it.)")
         report("spider", 100, urls=urls_found)
 
         # --- Active scan (only for active/full scan types) ---
