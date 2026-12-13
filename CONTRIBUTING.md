@@ -1,4 +1,4 @@
-# Contributing to AI Attack Chain Orchestrator
+# Contributing to Grym
 
 First off — thank you for considering a contribution! 🙏 This project turns a noisy pile of
 security-scanner output into a small, **evidence-backed**, validated picture of how a target
@@ -29,8 +29,8 @@ Look for issues labelled **`good first issue`** and **`help wanted`** to get sta
 
 ```bash
 # 1) Fork, then clone your fork
-git clone https://github.com/<your-username>/attack-chain-orchestrator.git
-cd attack-chain-orchestrator
+git clone https://github.com/<your-username>/grym.git
+cd grym
 
 # 2) Python env (3.11+, tested on 3.14)
 python -m venv .venv && source .venv/bin/activate

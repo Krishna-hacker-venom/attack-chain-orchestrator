@@ -138,4 +138,4 @@ def test_report_without_evidence_still_works():
     data = build_report_data("http://t", findings, [], {}, [])
     assert data["findings"][0]["proof"] is None
     md = render_markdown(data)
-    assert "Attack Chain Orchestrator" in md
+    assert "Grym" in md

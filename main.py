@@ -50,7 +50,7 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(title="Attack Chain Orchestrator", lifespan=lifespan)
+app = FastAPI(title="Grym", lifespan=lifespan)
 
 
 # --- Safety middleware: optional API-token auth + SAFE_MODE active-scan gate ---

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Attack Chain Orchestrator — one-command startup.
+# Grym — one-command startup.
 # Binds the API to 127.0.0.1 (NOT exposed to the internet). Idempotent.
 #
 #   ./run.sh            # start everything

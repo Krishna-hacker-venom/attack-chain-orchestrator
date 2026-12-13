@@ -118,7 +118,7 @@ class WhatWebAdapter:
         from app.core.scope_guard import scoped_get, ScopeEscapeError
         from app.core.engagement import request_headers
         findings: List[Dict] = []
-        headers = {"User-Agent": "attack-chain-orchestrator/whatweb-builtin",
+        headers = {"User-Agent": "grym/whatweb-builtin",
                    **request_headers()}
         try:
             r = scoped_get(target, timeout=self.timeout, headers=headers)

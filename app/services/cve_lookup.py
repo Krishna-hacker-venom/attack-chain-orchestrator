@@ -26,7 +26,7 @@ from typing import Optional
 
 _NVD = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 _OSV = "https://api.osv.dev/v1/query"
-_UA = "attack-chain-orchestrator-cve-lookup"  # generic; carries no user/target identity
+_UA = "grym-cve-lookup"  # generic; carries no user/target identity
 
 _cache: dict = {}
 _lock = threading.Lock()

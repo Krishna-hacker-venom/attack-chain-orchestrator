@@ -1,8 +1,8 @@
 <div align="center">
 
-# 🛡️ AI Attack Chain Orchestrator
+# 🔮 Grym
 
-### An AI-assisted penetration-testing pipeline
+### A grimoire of attack paths — an AI-assisted penetration-testing pipeline
 
 Point it at an **authorized** target. It runs real security tools (OWASP ZAP, nmap, nuclei, …),
 de-duplicates and correlates the findings, grounds them in **real CVEs** (looked up live,
@@ -161,8 +161,8 @@ flowchart LR
 
 ```bash
 # 1) Get the code
-git clone https://github.com/Krishna-hacker-venom/attack-chain-orchestrator.git
-cd attack-chain-orchestrator
+git clone https://github.com/Krishna-hacker-venom/grym.git
+cd grym
 
 # 2) Create the PostgreSQL database + user (defaults match .env.example)
 sudo -u postgres psql -c "CREATE USER chainuser WITH PASSWORD 'root';"
@@ -278,7 +278,7 @@ scanner. Secrets (`LLM_API_KEY` / `SECRET_KEY` / DB) are never touched and the o
 `.env` is backed up to `.env.bak`.
 
 ```bash
-cd ~/attack-chain-orchestrator
+cd ~/grym
 ./new-target.sh                      # interactive — current values shown as defaults
 #   or prepare it ahead of time:
 cp new-target.env.template my.env    # fill the values, then:
