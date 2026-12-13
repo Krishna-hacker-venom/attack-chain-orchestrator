@@ -33,7 +33,7 @@ err(){ echo -e "${R}[new-target]${NC} $*" >&2; }
 
 # Engagement keys this script manages (whitelist — nothing else is written).
 KEYS=(ENGAGEMENT_NAME ENGAGEMENT_SCOPE ENGAGEMENT_TARGET ENGAGEMENT_RPS \
-      ENGAGEMENT_HEADER ENGAGEMENT_AUTH SCAN_MODE SAFE_MODE SAST_ALLOWED_ROOTS)
+      ENGAGEMENT_HEADER ENGAGEMENT_AUTH SCAN_MODE SAFE_MODE MSF_AUTO_EXPLOIT SAST_ALLOWED_ROOTS)
 
 cur(){ grep -E "^$1=" "$ENV" 2>/dev/null | head -1 | cut -d= -f2- | sed 's/^[[:space:]]*//' || true; }
 
@@ -163,15 +163,22 @@ else AUTH="$AUTH_IN"; AUTH_SET=new; fi
 
 echo
 echo "7) Scan mode — MATCH YOUR WRITTEN AUTHORIZATION:"
-echo "     safe   = passive recon + detection + reporting only (active blocked)"
-echo "     waf    = passive + WAF-testing endpoints"
-echo "     active = full engagement (all active scanners)"
-MODE="$(ask "   SCAN_MODE (safe/waf/active)" "$(cur SCAN_MODE)")"
+echo "     safe    = passive recon + detection + reporting only (active blocked)"
+echo "     waf     = passive + WAF-testing endpoints"
+echo "     active  = full engagement (all active scanners; Metasploit check-only)"
+echo "     exploit = active + WEAPONIZED Metasploit auto-exploitation"
+MODE="$(ask "   SCAN_MODE (safe/waf/active/exploit)" "$(cur SCAN_MODE)")"
 MODE="${MODE:-safe}"
-if [ "$MODE" = "active" ]; then
-  warn "   'active' runs intrusive scanners. This needs explicit written authorization."
+MSF_ARM="$(cur MSF_AUTO_EXPLOIT)"; MSF_ARM="${MSF_ARM:-false}"
+if [ "$MODE" = "active" ] || [ "$MODE" = "exploit" ]; then
+  warn "   '$MODE' runs intrusive tools. This needs explicit written authorization."
   CONFIRM="$(ask "   Enable active scanning now (set SAFE_MODE=false)? (y/N)" "N")"
   case "$CONFIRM" in y|Y|yes|YES) SAFE=false ;; *) SAFE=true; warn "   keeping SAFE_MODE=true -> active scanners stay blocked until you flip it." ;; esac
+  if [ "$MODE" = "exploit" ]; then
+    warn "   'exploit' can FIRE real exploits — a fired exploit can CRASH the target service."
+    CONFIRM2="$(ask "   Arm weaponized auto-exploitation now (set MSF_AUTO_EXPLOIT=true)? (y/N)" "N")"
+    case "$CONFIRM2" in y|Y|yes|YES) MSF_ARM=true ;; *) MSF_ARM=false; warn "   keeping MSF_AUTO_EXPLOIT=false -> Metasploit stays check-only until you flip it." ;; esac
+  fi
 else
   SAFE=true
 fi
@@ -189,6 +196,7 @@ declare -a pairs=(
   "ENGAGEMENT_HEADER=$HEADER"
   "SCAN_MODE=$MODE"
   "SAFE_MODE=$SAFE"
+  "MSF_AUTO_EXPLOIT=$MSF_ARM"
   "SAST_ALLOWED_ROOTS=$SAST"
 )
 [ "$AUTH_SET" != "keep" ] && pairs+=("ENGAGEMENT_AUTH=$AUTH")
@@ -199,6 +207,7 @@ echo
 show_profile
 echo
 [ "$SAFE" = "false" ] && warn "ACTIVE scanning is ENABLED (SAFE_MODE=false). Only scan what you are permitted to."
+[ "$MSF_ARM" = "true" ] && warn "WEAPONIZED AUTO-EXPLOITATION is ARMED (SCAN_MODE=exploit + MSF_AUTO_EXPLOIT=true). Metasploit will FIRE exploits at in-scope hosts — a fired exploit can crash a service. Only within authorized scope."
 say "Restart the API to load the new target:"
 echo "    ./run.sh                              # start/reload the API, then drive it"
 echo "    ./full_run.sh ${TARGET:-<target>}     # full pipeline against this target"

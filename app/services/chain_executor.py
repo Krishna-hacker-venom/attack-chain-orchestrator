@@ -33,6 +33,10 @@ from app.tools.nikto_adapter import NiktoAdapter
 from app.tools.sqlmap_adapter import SqlmapAdapter
 from app.tools.nmap_adapter import NmapAdapter
 from app.tools.httpx_adapter import HttpxAdapter
+from app.tools.dalfox_adapter import DalfoxAdapter
+from app.tools.metasploit_adapter import (
+    MetasploitAdapter, suggest_modules, VULNERABLE, SESSION_OPENED,
+)
 
 
 # Execution verdicts (plain strings so this module stays decoupled from the ORM).
@@ -72,13 +76,20 @@ def _first_url_in(text: Optional[str]) -> Optional[str]:
 class ChainExecutor:
     """Maps planned steps to sandboxed adapters and executes them under scope control."""
 
-    def __init__(self, scope_guard: ScopeGuard):
+    def __init__(self, scope_guard: ScopeGuard, exploit_armed: bool = False):
         self.scope_guard = scope_guard
+        # exploit_armed is the SAME double-arming the API uses: the caller (the
+        # /chains/{id}/execute endpoint) passes exploit_armed=_exploit_armed(), which is
+        # true only when scan_mode=="exploit" AND MSF_AUTO_EXPLOIT=true. When false, a
+        # metasploit step runs `check`/`run` only — it verifies, never fires a payload.
+        self.exploit_armed = exploit_armed
         # Adapters are cheap wrappers; build lazily on first use.
         self._nuclei: Optional[NucleiAdapter] = None
         self._sqlmap: Optional[SqlmapAdapter] = None
         self._nmap: Optional[NmapAdapter] = None
         self._httpx: Optional[HttpxAdapter] = None
+        self._dalfox: Optional[DalfoxAdapter] = None
+        self._metasploit: Optional[MetasploitAdapter] = None
 
     # -- adapter accessors ------------------------------------------------
     @property
@@ -101,8 +112,18 @@ class ChainExecutor:
         self._httpx = self._httpx or HttpxAdapter(self.scope_guard)
         return self._httpx
 
+    @property
+    def dalfox(self) -> DalfoxAdapter:
+        self._dalfox = self._dalfox or DalfoxAdapter(self.scope_guard)
+        return self._dalfox
+
+    @property
+    def metasploit(self) -> MetasploitAdapter:
+        self._metasploit = self._metasploit or MetasploitAdapter(self.scope_guard)
+        return self._metasploit
+
     # -- tool routing -----------------------------------------------------
-    def _executor_for(self, tool: Optional[str]) -> Optional[Callable[[str], StepResult]]:
+    def _executor_for(self, tool: Optional[str]) -> Optional[Callable[..., StepResult]]:
         """Normalise a (possibly LLM-invented) tool name to an executor, or None."""
         t = (tool or "").lower()
         # direct adapters
@@ -114,6 +135,10 @@ class ChainExecutor:
             return self._exec_nikto
         if "nmap" in t:
             return self._exec_nmap
+        if "dalfox" in t or "xss" in t:
+            return self._exec_dalfox
+        if any(k in t for k in ("metasploit", "msf", "meterpreter", "exploit")):
+            return self._exec_metasploit
         if "httpx" in t:
             return self._exec_httpx
         # HTTP retrieval / probing family -> httpx prober
@@ -123,10 +148,13 @@ class ChainExecutor:
             "dirbuster", "ffuf", "directory", "spider", "crawl",
         )):
             return self._exec_http_probe
-        return None  # burp, metasploit, hydra, manual, etc. -> no sandboxed executor
+        return None  # burp, hydra, manual, etc. -> no sandboxed executor
 
     # -- individual executors (each returns StepResult) -------------------
-    def _exec_sqlmap(self, target: str) -> StepResult:
+    # Every executor accepts (target, step=None); most ignore `step`, but the
+    # metasploit/dalfox executors read it for the module / port / options the planner put
+    # on the step. execute_step always calls them as executor(target, step).
+    def _exec_sqlmap(self, target: str, step: Optional[dict] = None) -> StepResult:
         findings = self.sqlmap.execute(target)
         if findings and findings[0].get("error"):
             return StepResult(0, "sqlmap", target, FAILED,
@@ -140,7 +168,7 @@ class ChainExecutor:
         return StepResult(0, "sqlmap", target, FAILED,
                           "no injection detected at level=1/risk=1", raw=findings)
 
-    def _exec_nuclei(self, target: str) -> StepResult:
+    def _exec_nuclei(self, target: str, step: Optional[dict] = None) -> StepResult:
         findings = self.nuclei.execute(target)
         if findings and findings[0].get("error"):
             return StepResult(0, "nuclei", target, FAILED,
@@ -152,7 +180,7 @@ class ChainExecutor:
                               evidence=names[:500], raw=findings)
         return StepResult(0, "nuclei", target, FAILED, "no template matches", raw=findings)
 
-    def _exec_nikto(self, target: str) -> StepResult:
+    def _exec_nikto(self, target: str, step: Optional[dict] = None) -> StepResult:
         result = NiktoAdapter(timeout=120).execute(target)
         if not result.get("ok"):
             return StepResult(0, "nikto", target, FAILED,
@@ -165,7 +193,7 @@ class ChainExecutor:
                               raw=findings)
         return StepResult(0, "nikto", target, FAILED, "no nikto findings", raw=findings)
 
-    def _exec_nmap(self, target: str) -> StepResult:
+    def _exec_nmap(self, target: str, step: Optional[dict] = None) -> StepResult:
         findings = self.nmap.execute(target)
         if findings and findings[0].get("error"):
             return StepResult(0, "nmap", target, FAILED,
@@ -176,7 +204,7 @@ class ChainExecutor:
                               f"open ports: {ports}", evidence=ports[:500], raw=findings)
         return StepResult(0, "nmap", target, FAILED, "no open ports", raw=findings)
 
-    def _exec_http_probe(self, target: str) -> StepResult:
+    def _exec_http_probe(self, target: str, step: Optional[dict] = None) -> StepResult:
         findings = self.httpx.execute(target)
         if findings and findings[0].get("error"):
             return StepResult(0, "http-probe", target, FAILED,
@@ -190,6 +218,72 @@ class ChainExecutor:
                               f"HTTP {code} ({f.get('title') or 'no title'})",
                               evidence=str(f)[:500], raw=findings)
         return StepResult(0, "http-probe", target, FAILED, "no HTTP response", raw=findings)
+
+    def _exec_dalfox(self, target: str, step: Optional[dict] = None) -> StepResult:
+        result = self.dalfox.execute(target)
+        if not result.get("ok"):
+            return StepResult(0, "dalfox", target, FAILED,
+                              f"dalfox error: {result.get('error')}", raw=result)
+        findings = [f for f in result.get("findings", []) if f.get("type") in ("V", "R", "A")]
+        if findings:
+            params = ", ".join(sorted({f.get("param") or "?" for f in findings}))
+            verified = sum(1 for f in findings if f.get("type") == "V")
+            return StepResult(0, "dalfox", target, VALIDATED,
+                              f"XSS on param(s): {params} ({verified} verified)",
+                              evidence="; ".join(f.get("payload", "") for f in findings[:3])[:500],
+                              raw=findings)
+        return StepResult(0, "dalfox", target, FAILED, "no XSS detected", raw=findings)
+
+    # Module token the planner may embed in a step, e.g. "exploit/windows/smb/ms17_010...".
+    _MSF_MODULE_RE = re.compile(r"\b((?:exploit|auxiliary|post|payload)/[a-z0-9][a-z0-9/_.-]+)")
+    _DEFAULT_PORT = {"http": 80, "https": 443}
+
+    def _exec_metasploit(self, target: str, step: Optional[dict] = None) -> StepResult:
+        """In-chain Metasploit step. Resolves the host+port from the effective target,
+        finds a module to run (an explicit `exploit/...` token in the step payload/action,
+        else a service module inferred from the port), and runs it. Fires a real exploit
+        ONLY when self.exploit_armed (same double-arming as the API); otherwise `check`/`run`.
+        A VULNERABLE check or an opened session is VALIDATED; anything else is FAILED."""
+        step = step or {}
+        parsed = urlparse(target if "://" in target else f"//{target}")
+        host = parsed.hostname or target.split(":")[0].split("/")[0]
+        port = parsed.port or self._DEFAULT_PORT.get((parsed.scheme or "").lower())
+
+        # 1. explicit module named in the step?
+        blob = " ".join(str(step.get(k) or "") for k in ("payload", "action", "expected_output"))
+        m = self._MSF_MODULE_RE.search(blob.lower())
+        if m:
+            module = m.group(1)
+            action = "exploit" if (self.exploit_armed and module.startswith("exploit/")) else \
+                     ("run" if module.startswith("auxiliary/") else "check")
+            out = self.metasploit.run_steps([{
+                "module": module, "rhost": host, "rport": port, "action": action}])
+        else:
+            # 2. no explicit module -> infer candidate modules from the port and auto-run.
+            if port is None:
+                return StepResult(0, "metasploit", target, SKIPPED,
+                                  "no metasploit module in step and no port to infer from")
+            if not suggest_modules(None, port):
+                return StepResult(0, "metasploit", target, SKIPPED,
+                                  f"no metasploit module mapped for port {port}")
+            out = self.metasploit.auto_exploit(
+                [{"host": host, "port": port, "service": None}], arm=self.exploit_armed)
+
+        if not out.get("ok"):
+            return StepResult(0, "metasploit", target, FAILED,
+                              f"metasploit error: {out.get('error')}", raw=out)
+        results = out.get("results", [])
+        hits = [r for r in results if r.get("verdict") in (VULNERABLE, SESSION_OPENED)]
+        if hits:
+            how = ", ".join(f"{r['module']}={r['verdict']}" for r in hits[:4])
+            fired = any(r["verdict"] == SESSION_OPENED for r in hits)
+            return StepResult(0, "metasploit", target, VALIDATED,
+                              (f"{'EXPLOITED' if fired else 'exploitable'}: {how}"),
+                              evidence="; ".join(r.get("detail", "") for r in hits[:3])[:500],
+                              raw=results)
+        verdicts = ", ".join(sorted({r.get("verdict", "?") for r in results})) or "no modules run"
+        return StepResult(0, "metasploit", target, FAILED,
+                          f"not exploitable ({verdicts})", raw=results)
 
     # -- effective target resolution -------------------------------------
     def resolve_target(self, step: dict, chain_target: str) -> str:
@@ -232,7 +326,7 @@ class ChainExecutor:
 
         # 4. execute
         try:
-            res = executor(target)
+            res = executor(target, step)
         except Exception as e:  # adapter/scope failure -> treat as FAILED, never crash the chain
             return StepResult(n, tool, target, FAILED, f"executor exception: {e}")
         res.step_number = n

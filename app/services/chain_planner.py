@@ -78,6 +78,33 @@ class ChainResponse(BaseModel):
         }
 
 
+# Free-text ChainStep fields that could carry a hallucinated CVE id from the LLM.
+_CVE_SCRUB_FIELDS = ("action", "payload", "expected_output", "success_criteria",
+                     "bypass_technique", "reason")
+
+
+def scrub_chain_cves(chain: "ChainResponse", valid_ids) -> "ChainResponse":
+    """Anti-hallucination guard for the PLANNER output (the chain planner used to cite
+    CVE ids the LLM invented, e.g. a fake Log4Shell from the words "outdated Java").
+    Replace every CVE id in the chain's free text that is NOT in the target's REAL
+    looked-up set with a visible marker, so a fabricated CVE can never reach the saved
+    chain or the report. Mutates in place and returns the chain. An empty/None
+    valid_ids means nothing is verified -> strip every cited CVE (safe + conservative).
+    """
+    from app.services.correlation import filter_hallucinated_cves
+    ids = set(valid_ids or ())
+    if chain is None:
+        return chain
+    if getattr(chain, "objective", None):
+        chain.objective = filter_hallucinated_cves(chain.objective, ids)
+    for st in (chain.steps or []):
+        for fld in _CVE_SCRUB_FIELDS:
+            val = getattr(st, fld, None)
+            if val:
+                setattr(st, fld, filter_hallucinated_cves(val, ids))
+    return chain
+
+
 class ChainPlanner:
     def __init__(self):
         # Provider config: LLM_* settings, warna GROQ_API_KEY / Groq defaults fallback.

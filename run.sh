@@ -53,7 +53,7 @@ if curl -s -m5 http://localhost:8000/health >/dev/null 2>&1; then
   say "API is up. Current profile:"
   curl -s http://localhost:8000/health | python3 -m json.tool
   echo
-  say "Dashboard:  http://127.0.0.1:8000/ui/"
+  say "API docs:  http://127.0.0.1:8000/docs"
   say "Run a passive engagement:  ./engage.sh https://your-authorized-target"
 else
   err "API did not come up — check ~/server.log"; tail -n 20 "$HOME/server.log"; exit 1

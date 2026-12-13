@@ -12,13 +12,14 @@
 
 ## 1. What it is (tool information)
 
-A FastAPI service + build-free web dashboard that turns a noisy pile of scanner output into a
+A FastAPI service that turns a noisy pile of scanner output into a
 small, evidence-backed, validated picture of how a target could actually be attacked.
 
 **Key features**
 - **Real scanners, one API** — OWASP ZAP (spider + active), nmap/NSE, nuclei, nikto, sqlmap
-  (detection), XSStrike, testssl.sh, katana, masscan, whatweb, schemathesis, plus a SAST tier
-  (semgrep/CodeQL) for local source code.
+  (detection), XSStrike, **Dalfox** (XSS), testssl.sh, katana, masscan, whatweb, schemathesis,
+  wafw00f + **GoTestWAF** (WAF-effectiveness scoring), a SAST tier (semgrep/CodeQL) for local
+  source code, and **Metasploit** for service verification / (double-armed) auto-exploitation.
 - **Operator-trust model** — runs against **any target you point it at** by default; scope is
   *optional* confinement for bug-bounty discipline (§ Engagement Profile). You are responsible
   for only testing what you are authorized to.
@@ -30,11 +31,10 @@ small, evidence-backed, validated picture of how a target could actually be atta
   citing **real** CVEs from live NVD/OSV lookups (hallucinated CVE IDs are stripped).
 - **AI attack-chain planner** — grounded in the MITRE capability matrix; emits ordered steps
   with success criteria, a NetworkX dependency graph, and a PoC write-up.
-- **7-agent orchestration** — Recon → VulnAnalysis → Correlation → ChainPlanner → Bypass → PoC
-  → Report, runnable in one call (`/orchestrate`).
+- **8-agent orchestration** — Recon → VulnAnalysis → Correlation → ChainPlanner → Bypass →
+  Exploit → PoC → Report, runnable in one call (`/orchestrate`). The Exploit agent verifies
+  (check-only) unless weaponized exploitation is double-armed (see Safety controls).
 - **Reports** — Markdown, JSON, and **SARIF 2.1.0** (for CI / security tooling).
-- **Dashboard** at `/ui/` — severity/OWASP tiles, findings table, chain list, interactive
-  attack graph, and a ⚙ Target-setup panel.
 
 **Components**
 | Layer | Tech | Role |
@@ -44,7 +44,6 @@ small, evidence-backed, validated picture of how a target could actually be atta
 | Database | **PostgreSQL** (async, `asyncpg`) | findings, chains, evidence, audit trail |
 | AI planner | any **OpenAI-compatible LLM** (Groq default, or local Ollama) | proposes the attack chain |
 | Payload RAG | **ChromaDB** (offline embedding) | retrieves relevant attack payloads |
-| Frontend | **React + Cytoscape.js** via CDN (build-free) | dashboard at `/ui/` |
 
 ## 2. How it works (the pipeline)
 
@@ -109,7 +108,7 @@ sudo -u postgres psql -c "CREATE DATABASE attackchain OWNER chainuser;"
 # 6) Start the tool (idempotent; binds to 127.0.0.1, prints the active profile)
 ./run.sh
 ```
-Then open the dashboard at **http://127.0.0.1:8000/ui/**, or run the whole pipeline from the
+Then browse the API at **http://127.0.0.1:8000/docs**, or run the whole pipeline from the
 CLI: `./full_run.sh https://your-authorized-target` (see § Running it).
 
 - **`./setup.sh`** is idempotent: it won't overwrite an existing `.env` or secret. `SECRET_KEY`
@@ -119,13 +118,6 @@ CLI: `./full_run.sh https://your-authorized-target` (see § Running it).
   (re)starts the API, and prints `GET /health`. Safe to re-run.
 - **SAST tools are NOT installed by `setup.sh`** (semgrep's dependency pins conflict with the
   app). Install them isolated only if you want `/scan/sast` — see the SAST note further down.
-
-### The dashboard
-The React + Cytoscape.js dashboard at **`/ui/`** is build-free (loaded via CDN — no `npm`/build
-step). It shows the findings dashboard (severity/OWASP tiles + table), the chain list, an
-interactive attack-graph per chain, a link to the Markdown report, and a **⚙ Target setup**
-panel that sets the engagement (name/scope/target/rate/mode) live — no restart. It follows
-`ENGAGEMENT_TARGET`/`ENGAGEMENT_SCOPE`; it is not tied to any one target.
 
 ## LLM Configuration (bring your own API)
 The chain planner uses any OpenAI-compatible API. Set these in `.env` (no code change needed):
@@ -226,12 +218,19 @@ re-run). `engage.sh` prints the active-scan commands at the end for you to run d
 
 ### Safety controls (in `.env`)
 - **`SAFE_MODE=true`** (default): active/intrusive scanners (ZAP active, nuclei, nikto,
-  sqlmap, xsstrike, masscan, nmap, NSE, IDOR, chain-execute, WAF boundary/adaptive
-  probes) are blocked with **403**; passive recon + detection + planning + reporting
-  stay available. Set `SAFE_MODE=false` only when your program permits automated
+  sqlmap, xsstrike, dalfox, masscan, nmap, NSE, metasploit, IDOR, chain-execute, WAF
+  boundary/adaptive probes) are blocked with **403**; passive recon + detection + planning
+  + reporting stay available. Set `SAFE_MODE=false` only when your program permits automated
   active scanning. `GET /health` shows the current value.
-- **`API_TOKEN`**: if set, every call needs header `X-API-Token: <value>` (health,
-  dashboard and docs are exempt). Leave empty for local-only use behind `127.0.0.1`.
+- **`SCAN_MODE`** (overrides `SAFE_MODE`): `safe` (passive/detection only) · `waf`
+  (passive + WAF-testing only) · `active` (full active engagement; Metasploit stays
+  **check-only**) · `exploit` (active **+ weaponized Metasploit exploitation**).
+- **`MSF_AUTO_EXPLOIT=false`** (default): the second arming gate for Metasploit. A fired
+  exploit happens **only** with `SCAN_MODE=exploit` **and** `MSF_AUTO_EXPLOIT=true`; a fired
+  exploit can crash the target service, so set this only when your authorization explicitly
+  covers active exploitation of the in-scope hosts. `GET /health` shows `exploit_armed`.
+- **`API_TOKEN`**: if set, every call needs header `X-API-Token: <value>` (health
+  and docs are exempt). Leave empty for local-only use behind `127.0.0.1`.
 - The API binds to **`127.0.0.1`** via `run.sh` — it is not reachable from the network.
 
 ## Core Endpoints
@@ -247,6 +246,7 @@ re-run). `engage.sh` prints the active-scan commands at the end for you to run d
 | `/scan/nikto?target=<url>` | POST | Nikto web scan (sandboxed `ghcr.io/sullo/nikto`, JSON) |
 | `/scan/sqlmap?target=<url>&tamper=<csv>` | POST | SQLMap detection-only, `--level=1 --risk=1` (sandboxed). Optional `tamper` enables **WAF-bypass mode** — whitelisted evasion scripts (e.g. `space2comment,randomcase,charencode`) + `--random-agent`; evasion only, exploitation stays off |
 | `/scan/xsstrike?target=<url>&post_data=<body>` | POST | **XSStrike** — intelligent XSS scanner with **WAF-evading payload generation**. Detection use: stops at the first confirmed (efficiency-100) vector, reports it, persists confirmed hits as A03 findings. Needs `~/XSStrike` cloned (set `XSSTRIKE_PATH` to override) |
+| `/scan/dalfox?target=<url>&method=&data=&cookies=&params=<csv>&blind_url=&waf_evasion=&min_confidence=low\|high` | POST | **Dalfox** — fast parameter-aware XSS scanner (sandboxed `hahwul/dalfox` v3). Mines params, classifies reflection context, fires a tuned reflected/stored/DOM payload matrix and **verifies execution in a real DOM**; `blind_url` registers an OOB callback for blind XSS. `V`/`R`/`A` findings persist as A03 HYPOTHESIS. Honours the engagement rate cap (`--rate-limit`) + headers |
 | `/scan/testssl?target=<host>` | POST | testssl.sh TLS/SSL scan (sandboxed); findings map to OWASP A02 |
 | `/scan/katana?target=<url>&depth=2` | POST | Katana crawler (sandboxed); discovers endpoints for recon |
 | `/scan/whatweb?target=<url>` | POST | WhatWeb tech fingerprint (recon). Uses the `whatweb` CLI, or a built-in HTTP fingerprinter if whatweb is unavailable (`engine` field says which) |
@@ -264,6 +264,27 @@ export SEMGREP_BIN=~/.sast-venv/bin/semgrep
 # CodeQL is a separate CLI: download from github.com/github/codeql-cli-binaries
 # (or set CODEQL_BIN). It builds a DB then runs the language's security suite.
 ```
+
+### Exploitation (Metasploit) — ⚠️ double-armed
+These run the official `metasploitframework/metasploit-framework` container (sandboxed,
+network=host, memory-capped, auto-removed). Every target host is re-scope-checked before a
+module runs, and the engagement rate cap is honoured (global `THREADS 1` + an inter-module
+delay). **Firing a weaponized payload is double-armed:** it requires **both** `SCAN_MODE=exploit`
+**and** `MSF_AUTO_EXPLOIT=true`. With anything less (e.g. `SCAN_MODE=active`), these stay
+**check-only** — they verify exploitability and report a HYPOTHESIS, but never launch a payload.
+`AutoCheck` stays on even when armed, so Metasploit refuses to fire at a target its own `check`
+reports Safe. `/health` shows `scan_mode` + `exploit_armed`.
+
+| Endpoint | Method | Purpose |
+|---|---|---|
+| `/scan/metasploit/check` | POST | Verify ONE module against a host via its `check` method — **no payload fired**, allowed in `SCAN_MODE=active`. Body: `{module, rhost, rport?, options?}`. A VULNERABLE verdict persists as a HYPOTHESIS |
+| `/exploit/metasploit` | POST | Run ONE exploit module. **Fires only when double-armed**; otherwise safely downgrades to `check` and tells you how to arm. Body: `{module, rhost, rport?, options?, payload?, lhost?, lport?, cmd?}`. An opened session persists as a VALIDATED (evidence-backed) finding |
+| `/exploit/auto` | POST | **In-chain auto-exploitation** — map discovered services to Metasploit modules and run them. Body: `{services:[{host,port,service}]}` **or** `{target}` (pulls the latest nmap `Finding` rows). Verify-only unless double-armed; `lhost`/`lport` for reverse payloads. Every host re-scope-checked up front |
+
+Metasploit also runs **in-chain** two other ways: `ChainExecutor` routes planned `metasploit`/`exploit`
+steps to the module named in the step (or inferred from the port) during `POST /chains/{id}/execute`,
+and the `/orchestrate` multi-agent flow runs an **ExploitAgent** over the host's discovered services.
+Both obey the same double-arming — check-only unless `SCAN_MODE=exploit` + `MSF_AUTO_EXPLOIT=true`.
 
 ### Findings
 | Endpoint | Method | Purpose |
@@ -315,6 +336,8 @@ export SEMGREP_BIN=~/.sast-venv/bin/semgrep
 | `/firewall/adaptive-boundary?target=<url>&param=<name>&categories=<csv>` | POST | **Semi-automated WAF-bypass test**: for each blocked probe, try a broad evasion set and report which slip past the WAF filter. Encodings/mutations incl. inline + MySQL versioned comments, mixed/full-width case, tab/newline/nbsp whitespace, URL/double/triple-encode, logical-operator swap, overlong-UTF8 & IIS-unicode slash, null-byte, `${IFS}`/brace-expansion, and alt XSS event-handler vectors. Non-destructive — `bypassed` means "not blocked by the WAF", **not** a confirmed vuln |
 | `/firewall/parser-differential?target=<url>&param=<name>` | POST | **Rule-logic-gap detection** (WAF vs backend disagreement): HTTP Parameter Pollution (probe first vs last), method-override headers (`X-HTTP-Method-Override` / `X-Original-URL`), and the WAF's inspection **size cutoff** (payload buried behind benign padding). ~9 GET probes; reports HYPOTHESES to validate. **No** request smuggling and **no** origin-bypass (deliberately excluded) |
 | `/firewall/rate-limit-test?target=<url>&budget=30&burst=10` | POST | **Rate-limit robustness test** (OWASP API4:2023): trips the limit, then checks whether it is bypassable by presenting as a different client — spoofed `X-Forwarded-For` / `X-Real-IP` / `True-Client-IP` / `CF-Connecting-IP` / `Forwarded` (+ first/last-IP chain quirks) and a per-URL cache-buster. Reports `BYPASSABLE` only when a forged-client request succeeds while a clean **control** is still blocked (no time-window false positives). **Hard-capped** at `budget` requests (max 60); **aborts** if the source IP is already edge-banned. A detection finding for human validation — not an evasion engine, and it does not lift a WAF IP-ban |
+| `/firewall/gotestwaf?target=<url>&http_client=<gohttp\|chrome>&block_status_codes=<csv>&block_regex=<re>&test_set=<name>` | POST | **WAF-effectiveness scoring** via containerised [Wallarm GoTestWAF](https://github.com/wallarm/gotestwaf). Fires a large OWASP + community attack matrix (many encoders × placeholders) and grades, per category, how much the WAF **blocks vs. lets through**, plus a **false-positive** score from legitimate requests. `http_client=chrome` drives a **real headless Chromium** (via chromedp) so requests carry a genuine browser TLS/JA3 fingerprint + JS — the way past a client-fingerprint gate; it is heavier/slower and runs in a Chrome-capable container (writable FS + `--shm-size` + `--cap-add=SYS_ADMIN`, applied only to that run), so prefer `test_set=` or a higher `ENGAGEMENT_RPS` to keep it inside the timeout. `block_status_codes`/`block_regex` tell it how the WAF signals a block (default status `403`). Honours the engagement rate cap + identification header. Detection-only — a `bypassed` payload is a WAF gap to validate, **not** a confirmed exploit |
+| `/firewall/effectiveness?target=<url>&http_client=<gohttp\|chrome>` | POST | **WAF-effectiveness mode** — one graded assessment of how strong a WAF is: **detect + fingerprint** the WAF (names it), **score** it with GoTestWAF, then assemble a single **honest verdict** (letter grade, detection %, false-positive %, weakest categories, sample bypasses, recommendations) and render a Markdown report. Flags a **perimeter/fingerprint gate** (blocks attacks *and* legit traffic — not a real ruleset grade) and **inconclusive** runs rather than reporting a misleading score. The WAF-focused counterpart to `/orchestrate`; its grade is folded into `GET /report`. Allowed under `SCAN_MODE=waf` |
 
 ### RAG payload repository
 | Endpoint | Method | Purpose |
@@ -325,13 +348,13 @@ export SEMGREP_BIN=~/.sast-venv/bin/semgrep
 ### Multi-agent orchestration
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/orchestrate?target=<url>` | POST | Run the full 7-agent roster (Recon → VulnAnalysis → **Correlation** → ChainPlanner → Bypass → **PoC** → Report) against stored data for a target; persists any new chain, its PoC, and grounded correlation hypotheses. The Correlation step is non-fatal — if the live CVE lookup is unreachable it degrades to SKIPPED rather than failing the engagement |
+| `/orchestrate?target=<url>` | POST | Run the full 8-agent roster (Recon → VulnAnalysis → **Correlation** → ChainPlanner → Bypass → **Exploit** → **PoC** → Report) against stored data for a target; persists any new chain, its PoC, grounded correlation hypotheses, and Metasploit exploit/verify results. The **Exploit** agent maps the host's discovered nmap services to Metasploit modules — verify-only unless double-armed (`SCAN_MODE=exploit` + `MSF_AUTO_EXPLOIT=true`). Correlation + Exploit steps are non-fatal (degrade to SKIPPED) |
 
 ### Engagement / project management (spec Module 1)
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/engagement` | GET | The active engagement profile (name, scope, target, rps, mode) |
-| `/engagement/configure` | POST | **Set the target from inside the tool** (the "new target" template, served). JSON body with any of `name` / `scope` / `target` / `rps` / `header` / `auth` / `scan_mode` / `safe_mode` / `sast_roots` — only the fields you send change. Persists to `.env` **and applies live (no restart)**: settings are read per-request and `scope_guard` is rebuilt in place. The dashboard's **⚙ Target setup** panel calls this; `./new-target.sh` is the CLI equivalent. `auth` is write-only (never echoed back). |
+| `/engagement/configure` | POST | **Set the target from inside the tool** (the "new target" template, served). JSON body with any of `name` / `scope` / `target` / `rps` / `header` / `auth` / `scan_mode` / `safe_mode` / `sast_roots` — only the fields you send change. Persists to `.env` **and applies live (no restart)**: settings are read per-request and `scope_guard` is rebuilt in place. `./new-target.sh` is the CLI equivalent. `auth` is write-only (never echoed back). |
 | `/projects` | POST / GET | Create / list engagement projects |
 | `/projects/{id}/scope` | POST / GET | Add / list DB-backed scope assets for a project |
 | `/projects/{id}/authorize` | POST | Record an authorization attestation for a project |
@@ -359,20 +382,27 @@ the chain becomes `FAILED`; otherwise it stays `HYPOTHESIS`.
 | **Module 3 — Vulnerability Discovery** | ✅ ZAP, Nuclei, Nikto, testssl.sh, SQLMap (detection), **Schemathesis**, **Nmap NSE**, BOLA/IDOR validator; OWASP Web Top 10 2021 + API Top 10 2023 classifiers |
 | **Module 4 — Attack Chain Planner** | ✅ LLM planner grounded in the MITRE capability matrix; NetworkX `build_attack_graph`; `replan_chain`; YAML output |
 | **Module 5 — Exploit Executor & Validator** | ✅ `execute_step` / `capture_evidence` (SHA-256) / `validate_success` / `update_chain_status`; per-step scope re-check + timeout |
-| **Module 6 — Firewall/WAF Bypass Intelligence** | ✅ **wafw00f** fingerprinting (150+ WAFs) + builtin detector; `test_protection_boundary`; **adaptive bypass test** (evasion encodings); `suggest_bypass_technique`; SQLi WAF-bypass via sqlmap `--tamper`; XSS WAF-evasion via XSStrike |
+| **Module 6 — Firewall/WAF Bypass Intelligence** | ✅ **wafw00f** fingerprinting (150+ WAFs) + builtin detector; `test_protection_boundary`; **adaptive bypass test** (evasion encodings); **GoTestWAF effectiveness scoring + WAF-effectiveness mode** (graded detection/false-positive report, gate-vs-ruleset honest verdict); `suggest_bypass_technique`; SQLi WAF-bypass via sqlmap `--tamper`; XSS WAF-evasion via XSStrike |
 | **Module 7 — PoC Generator** | ✅ `generate_poc` / `validate_poc` / `store_poc` (`poc_scripts`) |
 | **Module 8 — Report Generator** | ✅ Markdown + JSON + SARIF 2.1.0 |
-| **§5.1 Multi-agent** | ✅ 7 agents: Recon, VulnAnalysis, Correlation, ChainPlanner, Bypass, PoC, Report |
+| **§5.1 Multi-agent** | ✅ 8 agents: Recon, VulnAnalysis, Correlation, ChainPlanner, Bypass, **Exploit**, PoC, Report |
 | **§5.2 Capability matrix** | ✅ MITRE 3-tier, injected into planner prompts |
 | **§5.3 RAG payload repository** | ✅ ChromaDB, offline embedding |
 | **§5.4 Hallucination control** | ✅ `GET /chains/{id}/hypothesis` emits the exact `ai_hypothesis` / `confidence` / `evidence_ids[]` / `validation_required` / `suggested_chain` contract |
 | **§6 Database schema** | ✅ all spec tables incl. `attack_surfaces`, `validated_findings`, `evidence`, `poc_scripts`, `tool_executions`, `audit_logs` |
 
-Exploitation-tier tools are wired in **detection mode only** — the platform's contract is that
-the AI proposes a `HYPOTHESIS` for a human to validate, never auto-weaponizes. SQLMap runs
-detection-only (optionally with WAF-bypass `--tamper`); **XSStrike** confirms reflected XSS and
-reports the WAF-evading vector but stops there. Fully-automated exploitation (SQLMap `--dump`/
-`--os-shell`, Metasploit auto-exploitation, Commix OS-command execution) remains **out of scope**.
+Most tools are wired in **detection mode** — the platform's default contract is that the AI
+proposes a `HYPOTHESIS` for a human to validate. SQLMap runs detection-only (optionally with
+WAF-bypass `--tamper`); **XSStrike**/**Dalfox** confirm XSS and report the vector.
+
+**Weaponized exploitation is opt-in and double-armed.** **Metasploit** is integrated for service
+verification (`check`/auxiliary — always safe, HYPOTHESIS output) and, when the operator sets
+**both** `SCAN_MODE=exploit` **and** `MSF_AUTO_EXPLOIT=true`, for actual auto-exploitation in the
+chain (`/exploit/auto`, `ChainExecutor` metasploit steps, the `ExploitAgent` in `/orchestrate`).
+Even armed, `AutoCheck` keeps Metasploit from firing at a target its own check reports Safe, every
+host is re-scope-checked, and the engagement rate cap applies. This is intended for **authorized
+engagements where exploitation is in scope** — a fired exploit can crash the target service.
+SQLMap `--dump`/`--os-shell` and Commix OS-command execution remain out of scope.
 
 *Environment notes:* `whatweb`'s packaged binary on this host is incomplete, so `/scan/whatweb`
 transparently falls back to a built-in HTTP fingerprinter (`engine: "builtin"`). `masscan` needs

@@ -141,9 +141,90 @@ def schemathesis_flags() -> list[str]:
     return flags
 
 
+def gotestwaf_flags() -> list[str]:
+    """GoTestWAF flags for the engagement rate cap and identification header — the
+    single source of truth, so the WAF-effectiveness scorer paces exactly like every
+    other adapter instead of re-deriving it inline.
+
+    Rate cap -> `--sendDelay` (ms between requests) computed from req/s, pinned to
+    `--workers 1` (N workers would multiply the effective rate by N, blowing the cap)
+    and `--randomDelay 1`. The `1` is deliberate and load-bearing: GoTestWAF feeds
+    randomDelay to `rand.Intn`, and `rand.Intn(0)` panics — 0 is never safe to pass.
+
+    Identification header -> `--addHeader` carries the program header (e.g.
+    `X-Intigriti: <user>`) ONLY. The authenticated-session secret is intentionally not
+    sent to a WAF-edge test, and GoTestWAF's `--addHeader` is single-valued anyway, so
+    the compliance header must win.
+
+    Empty (local lab, no cap) -> no flags; GoTestWAF keeps its own polite defaults
+    (400 ms delay, 5 workers)."""
+    flags: list[str] = []
+    rps = _rps()
+    if rps > 0:
+        flags += ["--sendDelay", str(max(1, round(1000.0 / rps))),
+                  "--randomDelay", "1", "--workers", "1"]
+    hdr = _header()
+    if hdr:
+        flags += ["--addHeader", hdr]
+    return flags
+
+
+def dalfox_flags() -> list[str]:
+    """Dalfox flags for the engagement rate cap + headers — the single source of truth,
+    so the XSS scanner paces exactly like every other adapter instead of re-deriving it.
+
+    Rate cap -> `--rate-limit <rps>` (dalfox v3's TRUE global requests/second cap, shared
+    across all workers) pinned to `--workers 1`. `--rate-limit` is the exact semantic match
+    for ENGAGEMENT_RPS — it bounds the total in-flight burst, not just a single worker's
+    spacing — so it is preferred over `--delay`; the single worker keeps bursts from
+    briefly exceeding the cap. No cap (local lab) -> no pacing flags, dalfox stays fast.
+
+    Headers -> repeatable `-H "Name: value"` (identification header first, then the
+    authenticated-session header) so reflected/stored XSS is tested as the logged-in user
+    when an engagement auth header is configured."""
+    flags: list[str] = []
+    if _rps() > 0:
+        flags += ["--rate-limit", str(_rps()), "--workers", "1"]
+    for line in header_lines():
+        flags += ["-H", line]
+    return flags
+
+
+def metasploit_setg_lines() -> list[str]:
+    """Global `setg` commands injected at the top of every Metasploit resource script,
+    so exploitation honours the engagement profile the same way CLI scanners do — the
+    single source of truth, never re-derived inline in the adapter.
+
+    * Rate cap -> `setg THREADS 1`: with a cap configured we never let a Metasploit
+      auxiliary scanner fan out into parallel request floods. (Metasploit has no global
+      req/s knob; the auto-exploit DRIVER additionally sleeps `inter_module_delay()`
+      between modules so a whole run stays low-and-slow.)
+    * Identification header -> `setg UserAgent <value>` when the program header is a
+      `User-Agent:` line, so HTTP exploit/scanner modules announce the engagement. Other
+      header names can't be set globally across Metasploit's heterogeneous modules, so
+      only a UA is propagated here (the auth SECRET is never pushed into msf globals)."""
+    lines: list[str] = []
+    if _rps() > 0:
+        lines.append("setg THREADS 1")
+    hdr = _header()
+    if hdr:
+        name, sep, value = hdr.partition(":")
+        if sep and name.strip().lower() in ("user-agent", "useragent"):
+            lines.append(f"setg UserAgent {value.strip()}")
+    return lines
+
+
+def inter_module_delay() -> float:
+    """Seconds the auto-exploit driver sleeps between Metasploit modules to keep a whole
+    multi-module run within the engagement req/s cap (Metasploit has no global rate flag,
+    so pacing the driver is how the cap is honoured across modules). 0 when no cap is set."""
+    rps = _rps()
+    return (1.0 / rps) if rps > 0 else 0.0
+
+
 def default_target() -> str:
-    """The primary target URL the dashboard (/ui) and engage flow default to, so the
-    UI is NOT hard-wired to any one target (e.g. Juice Shop). Precedence:
+    """The primary target URL the engage flow and API default to, so the
+    tool is NOT hard-wired to any one target (e.g. Juice Shop). Precedence:
       1. ENGAGEMENT_TARGET, if set (use verbatim — honours scheme/port/path)
       2. else the first ENGAGEMENT_SCOPE entry: a URL is used as-is; a bare host (CIDR
          suffix dropped) is wrapped as https://host

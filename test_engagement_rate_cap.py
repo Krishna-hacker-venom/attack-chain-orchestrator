@@ -49,11 +49,21 @@ def test_every_cli_tool_carries_the_rate_cap(rps5):
     # XSStrike `-d` is an inter-request delay in seconds (1/rps).
     assert ("-d", "0.2") in _pairs(eng.xsstrike_flags()), eng.xsstrike_flags()
 
+    # dalfox v3 global request/second cap `--rate-limit <rps>` pinned to one worker.
+    dfx = _pairs(eng.dalfox_flags())
+    assert ("--rate-limit", "5") in dfx, eng.dalfox_flags()
+    assert ("--workers", "1") in dfx, eng.dalfox_flags()
+
+    # Metasploit has no global req/s flag -> global THREADS pinned to 1, and the driver
+    # sleeps 1/rps between modules.
+    assert "setg THREADS 1" in eng.metasploit_setg_lines(), eng.metasploit_setg_lines()
+    assert eng.inter_module_delay() == pytest.approx(0.2)
+
 
 def test_identification_header_still_rides_along(rps5):
     # Closing the rate-cap gap must not drop the program identification header.
     for flags in (eng.nuclei_flags(), eng.httpx_flags(), eng.katana_flags(),
-                  eng.schemathesis_flags()):
+                  eng.schemathesis_flags(), eng.dalfox_flags()):
         assert "X-Program: tester" in flags, flags
     assert "X-Program: tester" in "".join(eng.xsstrike_flags())
 
@@ -63,9 +73,13 @@ def test_no_cap_configured_is_a_clean_no_op():
     settings.engagement_rps = 0
     try:
         for flags in (eng.nuclei_flags(), eng.httpx_flags(), eng.katana_flags(),
-                      eng.schemathesis_flags(), eng.sqlmap_flags(), eng.xsstrike_flags()):
+                      eng.schemathesis_flags(), eng.sqlmap_flags(), eng.xsstrike_flags(),
+                      eng.dalfox_flags()):
             joined = " ".join(flags)
             assert "rate-limit" not in joined and "--delay" not in joined and " -d " not in f" {joined} ", flags
+        # Metasploit: no THREADS pin and no inter-module sleep when uncapped.
+        assert "setg THREADS 1" not in eng.metasploit_setg_lines()
+        assert eng.inter_module_delay() == 0.0
         # Pacer with no cap must never sleep.
         assert eng.Pacer().min_interval == 0.0
     finally:

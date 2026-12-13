@@ -62,7 +62,7 @@ if [ -n "${1:-}" ]; then
        -d "{\"scope\":\"$THOST\",\"target\":\"$TARGET\"}" >/dev/null 2>&1; then
     ok "scoped this run to $THOST  (authorized targets only)"
   else
-    skip "could not auto-scope $THOST — add it to ENGAGEMENT_SCOPE in .env, or set scope in /ui"
+    skip "could not auto-scope $THOST — add it to ENGAGEMENT_SCOPE in .env, or POST /engagement/configure"
   fi
 fi
 
@@ -192,6 +192,5 @@ PY
 ok "wrote report.md  +  report.sarif.json"
 
 hdr "DONE"
-echo -e "  Dashboard : ${B}/ui/"
 echo -e "  Report    : $(pwd)/report.md"
 echo -e "  Findings  : curl -s '$B/candidate-findings?target=$TARGET'"

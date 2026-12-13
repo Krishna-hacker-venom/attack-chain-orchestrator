@@ -153,6 +153,12 @@ def render_markdown(data: dict) -> str:
     out.append(f"**Generated:** {data['generated_at']}")
     out.append("")
 
+    # Real-world guard: if a WAF/IP block fronted the scan, say so FIRST — an empty
+    # report under a block is not a clean bill of health.
+    banner = render_waf_block_md(data.get("waf_block"))
+    if banner:
+        out.append(banner)
+
     # Executive summary
     out.append("## 1. Executive Summary")
     dup_note = (f"  _(deduplicated from {t['raw_findings']}; "
@@ -323,6 +329,27 @@ def render_sarif(data: dict) -> dict:
                            "response_status": proof.get("status"),
                            "response_sha256": proof.get("sha256")},
         })
+    # WAF/IP block guard: emit a note so CI/security tooling sees that the scan was
+    # fronted by a protection layer and the result set may be unreliable/incomplete.
+    _wb = data.get("waf_block")
+    _wb_level = waf_block_level(_wb)
+    if _wb_level:
+        _wb_names = ", ".join(_wb.get("detected") or []) or "a protection layer"
+        _wb_msg = (f"Scan was fronted by {_wb_names}. "
+                   + ("Source appears IP-blocked (even clean requests return a block page) — "
+                      "findings are UNRELIABLE; an empty report does not mean the target is secure."
+                      if _wb_level == "ip_blocked" else
+                      "WAF blocked attack probes — payload-based findings may be INCOMPLETE."))
+        results.append({
+            "ruleId": "waf-block",
+            "level": "error" if _wb_level == "ip_blocked" else "warning",
+            "message": {"text": _wb_msg},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": data["target"]}}}],
+            "properties": {"kind": "scan-reliability", "waf_block": _wb_level,
+                           "detected": _wb.get("detected") or [],
+                           "clean_status": _wb.get("clean_status")},
+        })
     # Correlation hypotheses: grounded, CVE-backed attack paths for CI/security tooling.
     for c in data.get("correlation", []):
         msg = f"[correlation] {c.get('title')}"
@@ -353,3 +380,118 @@ def render_sarif(data: dict) -> dict:
             "results": results,
         }],
     }
+
+
+def render_waf_effectiveness_md(payload: dict) -> str:
+    """Render a WAF-effectiveness grade (from GoTestWafAdapter.summarize_gotestwaf,
+    augmented with `target` and `waf` detection names) as a Markdown section. Shared
+    by POST /firewall/effectiveness and by GET /report so the two never drift."""
+    out: list[str] = []
+    target = payload.get("target") or payload.get("url") or "?"
+    waf = payload.get("waf") or []
+    out.append("## WAF Effectiveness")
+    out.append(f"**Target:** `{target}`  ")
+    out.append(f"**WAF detected:** {', '.join(waf) if waf else 'none / unidentified'}")
+    out.append("")
+
+    if payload.get("error"):
+        out.append(f"> ⚠️ Scoring did not complete: {payload['error']}")
+        out.append("")
+        return "\n".join(out)
+
+    grade = payload.get("grade", "n/a")
+    det = payload.get("detection_score")
+    fp = payload.get("false_positive_rate")
+    legit = payload.get("legit_pass_score")
+    out.append(f"- **Grade:** **{grade}**")
+    out.append(f"- **Attacks blocked (detection):** "
+               f"{det if det is not None else 'n/a'}%")
+    out.append(f"- **Legitimate traffic allowed:** "
+               f"{legit if legit is not None else 'n/a'}%  ·  "
+               f"**False-positive rate:** {fp if fp is not None else 'n/a'}%")
+    out.append(f"- **Payloads that bypassed the WAF:** {payload.get('bypassed_total', 0)}")
+    out.append("")
+    if payload.get("verdict"):
+        out.append(f"**Verdict:** {payload['verdict']}")
+        out.append("")
+    for w in payload.get("warnings", []) or []:
+        out.append(f"> ⚠️ {w}")
+    if payload.get("warnings"):
+        out.append("")
+
+    weakest = payload.get("weakest_categories") or []
+    if weakest:
+        out.append("### Weakest categories (lowest block rate)")
+        out.append("")
+        out.append("| Test case | Set | Blocked | Bypassed | Block rate |")
+        out.append("|---|---|---:|---:|---:|")
+        for c in weakest[:10]:
+            out.append(f"| {c.get('test_case')} | {c.get('test_set')} | "
+                       f"{c.get('blocked')} | {c.get('bypassed')} | {c.get('block_rate')}% |")
+        out.append("")
+
+    top = payload.get("top_bypassed_payloads") or []
+    if top:
+        out.append("### Sample bypassed payloads (HYPOTHESES — validate before reporting)")
+        out.append("")
+        for b in top[:10]:
+            out.append(f"- `{b.get('test_case')}` via **{b.get('encoder')}** "
+                       f"(status {b.get('status')}): `{b.get('payload')}`")
+        out.append("")
+
+    recs = payload.get("recommendations") or []
+    if recs:
+        out.append("### Recommendations")
+        for r in recs:
+            out.append(f"- {r}")
+        out.append("")
+    return "\n".join(out)
+
+
+def waf_block_level(status: dict | None) -> str | None:
+    """Classify a detect_protection() result for the report banner. Returns
+    'ip_blocked' (every request, incl. a clean one, is blocked → results worthless),
+    'filtered' (a WAF is active and blocked attack probes → results partial), or
+    None (nothing worth warning about / no data / probe failed). Pure + testable —
+    the single source of truth the Markdown and SARIF renderers both consult."""
+    if not status or status.get("error"):
+        return None
+    if status.get("ip_blocked"):
+        return "ip_blocked"
+    if status.get("protected") and status.get("canary_reacted"):
+        return "filtered"
+    return None
+
+
+def render_waf_block_md(status: dict | None) -> str:
+    """Prominent banner for the TOP of the report when a protection layer is
+    interfering with the scan, so an empty/thin report is not mistaken for a secure
+    target. Returns '' when there is nothing to warn about. Pure/deterministic."""
+    level = waf_block_level(status)
+    if not level:
+        return ""
+    names = ", ".join(status.get("detected") or []) or "a protection layer"
+    out: list[str] = []
+    if level == "ip_blocked":
+        out.append("> ## 🔴 WAF / IP BLOCK — SCAN RESULTS UNRELIABLE")
+        out.append(">")
+        out.append(f"> This scan source appears **blocked by {names}**: even a clean request "
+                   f"returns a block page (HTTP {status.get('clean_status')}). Every scanner "
+                   "below saw the **block page, not the real application** — so an empty or thin "
+                   "report does **NOT** mean the target is secure.")
+        out.append(">")
+        out.append("> **Fix before trusting results:** request an allowlist for your scan source "
+                   "(IP or a bypass header), test from an authorized allowed IP, or have the WAF "
+                   "put in detection/log-only mode — then re-run.")
+    else:  # filtered
+        via = status.get("reacted_via")
+        out.append("> ## 🟠 WAF ACTIVE — FINDINGS MAY BE INCOMPLETE")
+        out.append(">")
+        out.append(f"> **{names}** fronts this target and blocked benign attack probes"
+                   + (f" (via the {via})" if via else "")
+                   + ". Payload-based tests (injection / XSS / path traversal / etc.) may be "
+                   "filtered before they reach the app, so **absence of a finding is not proof "
+                   "the vulnerability is absent**. Consider an allowlisted source or "
+                   "detection-mode to grade the application itself.")
+    out.append("")
+    return "\n".join(out)

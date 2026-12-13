@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     # descriptive). Set by ./new-target.sh. Optional.
     engagement_name: str = ""
     engagement_scope: str = ""
-    # Primary target URL the dashboard (/ui) and engage flow default to. OPTIONAL —
+    # Primary target URL the engage flow and API default to. OPTIONAL —
     # if blank it is derived from the first ENGAGEMENT_SCOPE entry (bare host ->
     # https://host). Set it when the host needs a specific scheme/port/path, e.g.
     #   ENGAGEMENT_TARGET=http://localhost:3000   (local Juice Shop lab)
@@ -85,9 +85,22 @@ class Settings(BaseSettings):
     #               adaptive-boundary). Baaki active scanners (nuclei, sqlmap,
     #               xsstrike, zap, nikto, nmap, masscan, idor, execute) BLOCKED.
     #               Use this when your authorization is "WAF testing only".
-    #   "active" -> sab active tools allowed (full engagement).
+    #   "active" -> sab active tools allowed (full engagement) — par exploit payloads
+    #               ABHI bhi nahi chalte (Metasploit sirf `check`, koi session nahi).
+    #   "exploit" -> active + WEAPONIZED auto-exploitation (Metasploit exploit modules
+    #               actually fire). Sabse intrusive tier. Isko bhi `MSF_AUTO_EXPLOIT=true`
+    #               chahiye — do-step arming, taaki galti se exploit na chale.
     # Khaali chhodo to SAFE_MODE se derive: true->safe, false->active.
     scan_mode: str = ""
+    # --- Auto-exploitation arming (Metasploit) ---
+    # Metasploit auto-exploitation is DOUBLE-GATED so weaponized payloads never fire by
+    # accident: it requires BOTH scan_mode="exploit" AND this flag true. With exploit
+    # mode but this flag false (the default), Metasploit steps run `check` only — they
+    # verify whether a target is exploitable and report it as a HYPOTHESIS, but never
+    # launch a payload or open a session. Flip this to true ONLY when your engagement
+    # authorization explicitly covers active exploitation of the in-scope hosts: a fired
+    # exploit can crash the target service. Scope confinement + the rate cap still apply.
+    msf_auto_exploit: bool = False
     # Agar set ho, har request ko `X-API-Token: <value>` header chahiye (API ko
     # protect karta hai). Khaali = no auth (sirf local lab ke liye theek).
     api_token: str = ""

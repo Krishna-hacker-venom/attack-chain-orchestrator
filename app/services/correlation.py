@@ -63,12 +63,19 @@ def _sev_from_cves(records: list) -> str:
 
 
 def component_hypotheses(cve_map: dict) -> list:
-    """One hypothesis per detected component that has real CVEs (A06)."""
+    """One hypothesis per detected component that has real CVEs (A06).
+
+    Components whose version is UNKNOWN are skipped: without a version, a keyword CVE
+    lookup matches every historical CVE for the product (e.g. ancient CVE-1999-* for a
+    bare 'java'/'tomcat'), which is pure noise, not an actionable finding. Pin the
+    version (recon or manual) to assess those — absence here is honest, not a miss."""
     out = []
     for comp, recs in (cve_map or {}).items():
         if not recs:
             continue
         name, version = comp
+        if not version:
+            continue  # version unknown -> CVE list isn't actionable; suppress the noise
         cves = [{"id": r["id"], "summary": r.get("summary", ""), "cvss": r.get("cvss"),
                  "severity": r.get("severity"), "url": r.get("url")} for r in recs]
         examples = "; ".join(f"{c['id']} ({c.get('severity') or c.get('cvss') or '-'})"

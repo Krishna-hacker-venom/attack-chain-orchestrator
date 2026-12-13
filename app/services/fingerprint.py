@@ -37,6 +37,15 @@ _COOKIE_HINTS = {
     "laravel_session": ("laravel", None), "_rails_session": ("ruby on rails", None),
     "ci_session": ("codeigniter", None), "django": ("django", None),
 }
+# Header tokens that are really a different product, and/or whose embedded version is
+# NOT the product's own version. value = (canonical_name, drop_version).
+#   "Apache-Coyote/1.1" is Tomcat's HTTP connector; the "1.1" is the connector protocol
+#   version, NOT the Tomcat version — so canonicalize to tomcat and drop that version
+#   (an unknown version is then correctly suppressed by correlation, instead of
+#   dumping every historical CVE for a mis-versioned product).
+_SERVER_ALIASES = {
+    "apache-coyote": ("tomcat", True),
+}
 
 
 def _norm(name: str) -> str:
@@ -51,6 +60,11 @@ def _add(out, name, version, evidence):
     name = _norm(name)
     if not name:
         return
+    alias = _SERVER_ALIASES.get(name)
+    if alias:
+        name = alias[0]
+        if alias[1]:            # drop the misleading embedded version
+            version = None
     key = (name, version or "")
     if key in out:
         return

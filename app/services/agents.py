@@ -121,8 +121,34 @@ class PoCAgent:
             return AgentResult(self.name, self.role, "ERROR", str(e))
 
 
+class ExploitAgent:
+    name, role = "ExploitAgent", "Verify / auto-exploit discovered services (Metasploit)"
+
+    def run(self, adapter, services, armed: bool = False,
+            lhost: Optional[str] = None, lport: Optional[int] = None) -> AgentResult:
+        """Map discovered services to Metasploit modules and run them. armed mirrors the
+        API double-arming (scan_mode==exploit AND MSF_AUTO_EXPLOIT); when false this only
+        VERIFIES (auxiliary run / exploit check) and never fires a payload."""
+        if not services:
+            return AgentResult(self.name, self.role, "SKIPPED",
+                               "no discovered services (run /scan/nmap first)", None)
+        try:
+            out = adapter.auto_exploit(services, arm=armed, lhost=lhost, lport=lport)
+        except Exception as e:
+            return AgentResult(self.name, self.role, "ERROR", str(e))
+        if not out.get("ok"):
+            return AgentResult(self.name, self.role, "SKIPPED",
+                               out.get("error") or "no modules mapped to services", out)
+        results = out.get("results", [])
+        hits = [r for r in results if r.get("verdict") in ("VULNERABLE", "SESSION_OPENED")]
+        mode = "auto-exploited" if armed else "verified (check-only)"
+        return AgentResult(self.name, self.role, "OK",
+                           f"{mode}: {len(hits)} exploitable of "
+                           f"{out.get('modules_planned', 0)} module(s)", out)
+
+
 class ReportAgent:
-    name, role = "ReportAgent", "Assemble findings + chains into a report"
+    name, role = "ReportAgent","Assemble findings + chains into a report"
 
     def run(self, totals: dict) -> AgentResult:
         return AgentResult(self.name, self.role, "OK",

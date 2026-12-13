@@ -3,7 +3,6 @@ import sys
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, Request
 from fastapi.responses import PlainTextResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 import os as _os
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy import select, func, delete
@@ -59,22 +58,36 @@ app = FastAPI(title="Attack Chain Orchestrator", lifespan=lifespan)
 # reporting, RAG and project mgmt stay available.
 _ACTIVE_EXACT = {
     "/scan/zap/full", "/scan/nuclei", "/scan/nikto", "/scan/sqlmap",
-    "/scan/xsstrike", "/scan/masscan", "/scan/katana",
+    "/scan/xsstrike", "/scan/dalfox", "/scan/masscan", "/scan/katana",
+    "/scan/metasploit/check", "/exploit/metasploit", "/exploit/auto",
     "/authz/idor-test", "/firewall/test-boundary", "/firewall/adaptive-boundary",
     "/firewall/rate-limit-test", "/firewall/parser-differential",
+    "/firewall/gotestwaf", "/firewall/effectiveness",
 }
+# Endpoints that can FIRE a weaponized exploit (vs. only verify). These additionally
+# require scan_mode="exploit" (not just "active") AND settings.msf_auto_exploit; in
+# "active" mode they run but stay check-only. The gate below allows them under active;
+# the arming decision (whether a payload actually launches) is made per-request.
+_EXPLOIT_FIRE_PATHS = {"/exploit/metasploit", "/exploit/auto"}
 # The WAF-testing endpoints — the only active ones allowed in "waf" mode.
 _WAF_TEST_PATHS = {"/firewall/test-boundary", "/firewall/adaptive-boundary",
-                   "/firewall/rate-limit-test", "/firewall/parser-differential"}
-# Endpoints exempt from API-token auth (health, static dashboard, API docs).
-_AUTH_EXEMPT_PREFIXES = ("/ui", "/docs", "/redoc", "/openapi.json", "/health", "/favicon")
+                   "/firewall/rate-limit-test", "/firewall/parser-differential",
+                   "/firewall/gotestwaf", "/firewall/effectiveness"}
+# Endpoints exempt from API-token auth (health, API docs).
+_AUTH_EXEMPT_PREFIXES = ("/docs", "/redoc", "/openapi.json", "/health", "/favicon")
 
 
 def _scan_mode() -> str:
     m = (settings.scan_mode or "").strip().lower()
-    if m in ("safe", "waf", "active"):
+    if m in ("safe", "waf", "active", "exploit"):
         return m
     return "safe" if settings.safe_mode else "active"
+
+
+def _exploit_armed() -> bool:
+    """True only when weaponized Metasploit exploitation is double-armed: scan_mode
+    'exploit' AND MSF_AUTO_EXPLOIT=true. Anything less => Metasploit stays check-only."""
+    return _scan_mode() == "exploit" and bool(getattr(settings, "msf_auto_exploit", False))
 
 
 def _is_active_path(path: str, method: str) -> bool:
@@ -83,6 +96,8 @@ def _is_active_path(path: str, method: str) -> bool:
     if path in _ACTIVE_EXACT:
         return True
     if path.startswith("/scan/nmap"):        # /scan/nmap, /scan/nmap/nse, /scan/nmap/chain
+        return True
+    if path.startswith("/scan/metasploit") or path.startswith("/exploit/"):
         return True
     if path.startswith("/chains/") and path.endswith("/execute"):
         return True
@@ -97,9 +112,12 @@ async def safety_gate(request: Request, call_next):
         if request.headers.get("x-api-token") != settings.api_token:
             return JSONResponse(status_code=401,
                                 content={"detail": "Missing or invalid X-API-Token header"})
-    # 2) Scan-mode gate.
+    # 2) Scan-mode gate. "active" and "exploit" both allow the active endpoints; the
+    # exploit-FIRING decision (whether a Metasploit payload actually launches) is a
+    # separate per-request arming check (_exploit_armed), so exploit endpoints are
+    # reachable in "active" mode but behave check-only there.
     mode = _scan_mode()
-    if mode != "active" and _is_active_path(path, method):
+    if mode not in ("active", "exploit") and _is_active_path(path, method):
         # In "waf" mode the WAF-testing endpoints are allowed; everything else active is not.
         if mode == "waf" and path in _WAF_TEST_PATHS:
             pass
@@ -108,7 +126,8 @@ async def safety_gate(request: Request, call_next):
                 "detail": "SCAN_MODE=waf (WAF-testing only): this endpoint is blocked because "
                           "it goes beyond WAF testing. Allowed: /firewall/detect, "
                           "/firewall/test-boundary, /firewall/adaptive-boundary, "
-                          "/firewall/rate-limit-test, /firewall/parser-differential. To run "
+                          "/firewall/rate-limit-test, /firewall/parser-differential, "
+                          "/firewall/gotestwaf, /firewall/effectiveness. To run "
                           "other active scans set SCAN_MODE=active — only if your authorization covers it.",
                 "scan_mode": "waf", "blocked_path": path})
         else:  # safe
@@ -172,6 +191,7 @@ async def health():
             "scope_unrestricted": scope_guard.unrestricted,
             "scan_mode": _scan_mode(),
             "safe_mode": settings.safe_mode,
+            "exploit_armed": _exploit_armed(),
             "api_token_required": bool(settings.api_token)}
 
 
@@ -661,8 +681,12 @@ from app.tools.masscan_adapter import MasscanAdapter
 from app.tools.schemathesis_adapter import SchemathesisAdapter
 from app.tools.semgrep_adapter import SemgrepAdapter
 from app.tools.codeql_adapter import CodeqlAdapter
+from app.tools.dalfox_adapter import DalfoxAdapter
+from app.tools.metasploit_adapter import MetasploitAdapter
 nuclei = NucleiAdapter(scope_guard)
 sqlmap = SqlmapAdapter(scope_guard)
+dalfox = DalfoxAdapter(scope_guard)
+metasploit = MetasploitAdapter(scope_guard)
 testssl = TestsslAdapter(scope_guard)
 katana = KatanaAdapter(scope_guard)
 whatweb = WhatWebAdapter(scope_guard)
@@ -954,6 +978,225 @@ async def scan_xsstrike(target: str, post_data: Optional[str] = None,
     return {"target": target, "scan_id": scan_id, "findings_saved": saved, **result}
 
 
+@app.post("/scan/dalfox")
+async def scan_dalfox(target: str, method: str = "GET",
+                      data: Optional[str] = None, cookies: Optional[str] = None,
+                      blind_url: Optional[str] = None, params: Optional[str] = None,
+                      waf_evasion: bool = False, follow_redirects: bool = False,
+                      min_confidence: str = "low", timeout: int = 0,
+                      db: AsyncSession = Depends(get_db)):
+    """Dalfox XSS detection (sandboxed). `target`: a parameterised URL, e.g.
+    http://host/page?q=test. Mines params, classifies reflection context, fires a tuned
+    XSS matrix and (for DOM) verifies execution. Confirmed/reflected vectors persist as
+    A03 HYPOTHESIS findings for a human to validate. `params`: CSV of parameter names to
+    restrict to. `blind_url`: operator-provided OOB callback for blind XSS."""
+    await _guard(db, "dalfox", target)
+    t0 = _time.time()
+    param_list = [p.strip() for p in params.split(",")] if params else None
+    result = await asyncio.to_thread(
+        dalfox.execute, target, method, data, cookies, blind_url, None, param_list,
+        waf_evasion, follow_redirects, False, min_confidence, timeout)
+    err = not result.get("ok")
+    scan_id = str(uuid.uuid4())
+    saved = 0
+    _SEV = {"high": Severity.HIGH, "medium": Severity.MEDIUM, "low": Severity.LOW,
+            "info": Severity.INFO}
+    if not err:
+        for f in result.get("findings", []):
+            if f.get("type") not in ("V", "R", "A"):   # skip grep/informational noise
+                continue
+            db.add(CandidateFinding(
+                scan_id=scan_id, target=target, source_tool="dalfox",
+                alert_name="Cross-Site Scripting (XSS)", url=f.get("url") or target,
+                param=f.get("param"), risk=_SEV.get(f.get("severity"), Severity.MEDIUM),
+                confidence=str(f.get("confidence") or ""),
+                owasp_category=classify({"name": "cross-site scripting", "tags": ["xss"]}),
+                affected_urls_count=1,
+                raw_evidence=f"[{f.get('kind')}] {f.get('inject_type') or ''} "
+                             f"{f.get('payload') or ''} | {f.get('evidence') or ''}"[:2000],
+                status=FindingStatus.HYPOTHESIS))
+            saved += 1
+    db.add(ToolExecution(tool_name="dalfox", target=target,
+                         status="ERROR" if err else "OK",
+                         duration_ms=int((_time.time() - t0) * 1000), findings_count=saved,
+                         summary=(result.get("error") if err
+                                  else f"findings={len(result.get('findings', []))} "
+                                       f"verified={result.get('verified_count', 0)}")[:500]))
+    await db.commit()
+    if err:
+        raise HTTPException(status_code=502, detail=result.get("error") or "dalfox failed")
+    return {"target": target, "scan_id": scan_id, "findings_saved": saved, **result}
+
+
+class MsfCheckInput(BaseModel):
+    module: str
+    rhost: str
+    rport: Optional[int] = None
+    options: dict = {}
+
+
+class MsfExploitInput(BaseModel):
+    module: str
+    rhost: str
+    rport: Optional[int] = None
+    options: dict = {}
+    payload: Optional[str] = None
+    lhost: Optional[str] = None
+    lport: Optional[int] = None
+    cmd: Optional[str] = None
+
+
+class AutoExploitInput(BaseModel):
+    target: Optional[str] = None            # host to pull discovered services from (nmap)
+    services: list[dict] = []               # explicit [{host, port, service}] (overrides target)
+    lhost: Optional[str] = None
+    lport: Optional[int] = None
+    timeout: int = 0
+
+
+async def _persist_msf_result(db, target, results, armed):
+    """Persist Metasploit per-module verdicts: a VULNERABLE check or an opened session
+    becomes a CandidateFinding; an opened session is evidence-backed so it is VALIDATED,
+    a check is a HYPOTHESIS. Returns the number of findings saved."""
+    from app.tools.metasploit_adapter import VULNERABLE, SESSION_OPENED
+    saved = 0
+    for r in results:
+        v = r.get("verdict")
+        if v not in (VULNERABLE, SESSION_OPENED):
+            continue
+        is_session = v == SESSION_OPENED
+        db.add(CandidateFinding(
+            scan_id=str(uuid.uuid4()), target=target, source_tool="metasploit",
+            alert_name=f"{'Exploited' if is_session else 'Exploitable'}: {r.get('module')}",
+            url=f"{r.get('rhost')}:{r.get('rport') or ''}".rstrip(":"),
+            param=None,
+            risk=Severity.CRITICAL if is_session else Severity.HIGH,
+            confidence="confirmed" if is_session else "check",
+            owasp_category=classify({"name": r.get("module") or "",
+                                     "tags": ["rce", "exploit", "vulnerable-component"]}),
+            affected_urls_count=1,
+            raw_evidence=f"[{v}] {r.get('detail') or ''}"[:2000],
+            status=FindingStatus.VALIDATED if is_session else FindingStatus.HYPOTHESIS))
+        saved += 1
+    return saved
+
+
+@app.post("/scan/metasploit/check")
+async def metasploit_check(body: MsfCheckInput, db: AsyncSession = Depends(get_db)):
+    """Verify ONE Metasploit module against a host via its `check` method — no payload is
+    ever fired. Reports whether the target is (appears) vulnerable, as a HYPOTHESIS. This
+    is the detection-grade use of Metasploit and is allowed in SCAN_MODE=active."""
+    await _guard(db, "metasploit", body.rhost)
+    t0 = _time.time()
+    out = await asyncio.to_thread(metasploit.check, body.module, body.rhost,
+                                  body.rport, body.options)
+    if not out.get("ok"):
+        db.add(ToolExecution(tool_name="metasploit", target=body.rhost, status="ERROR",
+                             duration_ms=int((_time.time() - t0) * 1000), findings_count=0,
+                             summary=(out.get("error") or "check failed")[:500]))
+        await db.commit()
+        raise HTTPException(status_code=502, detail=out.get("error") or "metasploit check failed")
+    saved = await _persist_msf_result(db, body.rhost, out["results"], armed=False)
+    db.add(ToolExecution(tool_name="metasploit", target=body.rhost, status="OK",
+                         duration_ms=int((_time.time() - t0) * 1000), findings_count=saved,
+                         summary=f"check {body.module} -> "
+                                 f"{out['results'][0]['verdict'] if out['results'] else '?'}"[:500]))
+    await db.commit()
+    return {"target": body.rhost, "mode": "check", "findings_saved": saved, **out}
+
+
+@app.post("/exploit/metasploit")
+async def metasploit_exploit(body: MsfExploitInput, db: AsyncSession = Depends(get_db)):
+    """Run ONE Metasploit exploit module. DOUBLE-ARMED: it only FIRES a payload when
+    scan_mode=="exploit" AND MSF_AUTO_EXPLOIT=true. Otherwise it safely downgrades to a
+    `check` and tells you how to arm. AutoCheck stays on even when armed, so Metasploit
+    refuses to fire at a target its own check reports Safe."""
+    await _guard(db, "metasploit", body.rhost)
+    armed = _exploit_armed()
+    t0 = _time.time()
+    if armed:
+        out = await asyncio.to_thread(
+            metasploit.exploit, body.module, body.rhost, body.rport, body.options,
+            body.payload, body.lhost, body.lport, body.cmd)
+    else:
+        out = await asyncio.to_thread(metasploit.check, body.module, body.rhost,
+                                      body.rport, body.options)
+    if not out.get("ok"):
+        raise HTTPException(status_code=502, detail=out.get("error") or "metasploit failed")
+    saved = await _persist_msf_result(db, body.rhost, out["results"], armed=armed)
+    db.add(ToolExecution(tool_name="metasploit", target=body.rhost,
+                         status="OK", duration_ms=int((_time.time() - t0) * 1000),
+                         findings_count=saved,
+                         summary=f"{'exploit' if armed else 'check(not armed)'} {body.module}"[:500]))
+    await db.commit()
+    resp = {"target": body.rhost, "armed": armed,
+            "mode": "exploit" if armed else "check", "findings_saved": saved, **out}
+    if not armed:
+        resp["note"] = ("Exploit NOT fired — ran check only. To weaponize, set "
+                        "SCAN_MODE=exploit AND MSF_AUTO_EXPLOIT=true (only within authorized "
+                        "scope; a fired exploit can crash the target service).")
+    return resp
+
+
+@app.post("/exploit/auto")
+async def exploit_auto(body: AutoExploitInput, db: AsyncSession = Depends(get_db)):
+    """In-chain auto-exploitation: map discovered services to Metasploit modules and run
+    them. Provide `services` explicitly, or a `target` host to pull the latest nmap
+    `Finding` rows. DOUBLE-ARMED: exploit modules FIRE only when scan_mode=="exploit" AND
+    MSF_AUTO_EXPLOIT=true; otherwise everything runs in verification mode (auxiliary `run`,
+    exploit `check`). Every service host is re-scope-checked before any module runs."""
+    armed = _exploit_armed()
+    services = list(body.services or [])
+    if not services and body.target:
+        await _guard(db, "exploit_auto", body.target)
+        host = body.target
+        if "://" in host:
+            from urllib.parse import urlparse as _up
+            host = _up(host).hostname or host
+        host = host.split(":")[0]
+        rows = (await db.execute(
+            select(Finding).where(Finding.host == host).order_by(Finding.id.desc()).limit(200)
+        )).scalars().all()
+        services = [{"host": f.host, "port": f.port, "service": f.service} for f in rows]
+        if not services:
+            raise HTTPException(status_code=404, detail=(
+                f"No stored nmap services for host {host!r}. Run POST /scan/nmap?target="
+                f"{host} first, or pass an explicit `services` list."))
+    if not services:
+        raise HTTPException(status_code=400, detail="Provide `services` or a `target` host.")
+
+    # Scope-gate every distinct host up front (defence in depth; the adapter re-checks too).
+    for svc in services:
+        h = str(svc.get("host") or svc.get("rhost") or "")
+        if h:
+            scope_guard.validate_or_raise(h)
+
+    t0 = _time.time()
+    out = await asyncio.to_thread(metasploit.auto_exploit, services, armed,
+                                  body.lhost, body.lport, body.timeout)
+    if not out.get("ok"):
+        db.add(ToolExecution(tool_name="exploit_auto", target=(body.target or "services"),
+                             status="ERROR", duration_ms=int((_time.time() - t0) * 1000),
+                             findings_count=0, summary=(out.get("error") or "failed")[:500]))
+        await db.commit()
+        raise HTTPException(status_code=502, detail=out.get("error") or "auto-exploit failed")
+    tgt = body.target or (services[0].get("host") if services else "services")
+    saved = await _persist_msf_result(db, tgt, out["results"], armed=armed)
+    vuln = sum(1 for r in out["results"] if r["verdict"] in ("VULNERABLE", "SESSION_OPENED"))
+    db.add(ToolExecution(tool_name="exploit_auto", target=tgt, status="OK",
+                         duration_ms=int((_time.time() - t0) * 1000), findings_count=saved,
+                         summary=f"armed={armed} modules={out.get('modules_planned')} "
+                                 f"hits={vuln}"[:500]))
+    await db.commit()
+    resp = {"target": tgt, "armed": armed,
+            "mode": "exploit" if armed else "verify", "findings_saved": saved, **out}
+    if not armed:
+        resp["note"] = ("Verification mode (no payloads fired). To weaponize auto-exploitation, "
+                        "set SCAN_MODE=exploit AND MSF_AUTO_EXPLOIT=true — only within authorized "
+                        "scope; fired exploits can crash target services.")
+    return resp
+
+
 @app.post("/scan/testssl")
 async def scan_testssl(target: str, db: AsyncSession = Depends(get_db)):
     """testssl.sh TLS/SSL scan (sandboxed). Findings map to OWASP A02."""
@@ -1184,7 +1427,9 @@ async def execute_chain(chain_id: str, db: AsyncSession = Depends(get_db)):
         "dependency": s.dependency,
     } for s in step_rows]
 
-    executor = ChainExecutor(scope_guard)
+    # exploit_armed mirrors the API double-arming: metasploit steps fire a payload only
+    # when scan_mode=="exploit" AND MSF_AUTO_EXPLOIT=true; otherwise they verify (check).
+    executor = ChainExecutor(scope_guard, exploit_armed=_exploit_armed())
     results = await asyncio.to_thread(executor.execute_chain, chain.target, step_dicts)
 
     by_number = {s.step_number: s for s in step_rows}
@@ -1368,6 +1613,7 @@ from app.services.report_generator import build_report_data, render_markdown
 
 @app.get("/report")
 async def generate_report(target: str, format: str = "markdown",
+                          waf_check: bool = True,
                           db: AsyncSession = Depends(get_db)):
     like = f"{target}%"
     findings = (await db.execute(
@@ -1405,12 +1651,43 @@ async def generate_report(target: str, format: str = "markdown",
 
     data = build_report_data(target, findings, chains, steps_by_chain, audits,
                              evidence_by_finding)
+    # Real-world guard: check (best-effort) whether a WAF/IP block is fronting the
+    # target, so an empty/thin report under a block is flagged, not mistaken for a
+    # clean result. Benign canary, scope-guarded; never allowed to break the report.
+    if waf_check:
+        try:
+            from app.services.waf import detect_protection
+            data["waf_block"] = await asyncio.to_thread(detect_protection, target)
+        except Exception:
+            data["waf_block"] = None
+    # WAF-effectiveness grade, if one was run for this target (latest wins). Stored as
+    # a compact JSON payload in the gotestwaf-effectiveness ToolExecution row.
+    waf_eff = (await db.execute(
+        select(ToolExecution)
+        .where(ToolExecution.tool_name == "gotestwaf-effectiveness",
+               ToolExecution.target.like(like))
+        .order_by(ToolExecution.id.desc()).limit(1)
+    )).scalars().first()
+    waf_eff_payload = None
+    if waf_eff and waf_eff.summary:
+        try:
+            import json as _json_rep
+            waf_eff_payload = _json_rep.loads(waf_eff.summary)
+        except (ValueError, TypeError):
+            waf_eff_payload = None
+
     if format == "json":
+        if waf_eff_payload:
+            data["waf_effectiveness"] = waf_eff_payload
         return data
     if format == "sarif":
         from app.services.report_generator import render_sarif
         return render_sarif(data)
-    return PlainTextResponse(render_markdown(data), media_type="text/markdown")
+    md = render_markdown(data)
+    if waf_eff_payload:
+        from app.services.report_generator import render_waf_effectiveness_md
+        md = md + "\n\n" + render_waf_effectiveness_md(waf_eff_payload)
+    return PlainTextResponse(md, media_type="text/markdown")
 
 
 # =========================================================================
@@ -1898,6 +2175,125 @@ async def firewall_parser_differential(target: str, param: Optional[str] = None,
     return result
 
 
+@app.post("/firewall/gotestwaf")
+async def firewall_gotestwaf(target: str, waf_name: str = "generic",
+                             http_client: str = "gohttp",
+                             block_status_codes: Optional[str] = None,
+                             block_regex: Optional[str] = None,
+                             test_set: Optional[str] = None,
+                             skip_block_check: bool = False,
+                             db: AsyncSession = Depends(get_db)):
+    """WAF *effectiveness* scoring via Wallarm GoTestWAF (containerised). Fires a large
+    OWASP + community attack matrix and grades, per category, how much the WAF blocks
+    vs. lets through, plus a false-positive score. Honours the engagement rate cap and
+    identification header. Detection-only: a 'bypassed' payload is a WAF gap to
+    validate, not a confirmed exploit.
+
+    http_client=chrome impersonates Chrome's TLS to get past a client-fingerprint gate
+    (set it when the default client is blocked at the edge). block_status_codes /
+    block_regex tell the scorer how the WAF signals a block (default status 403)."""
+    await _guard(db, "gotestwaf", target)
+    from app.tools.gotestwaf_adapter import GoTestWafAdapter
+    t0 = _time.time()
+    result = await asyncio.to_thread(
+        GoTestWafAdapter(scope_guard).execute, target, waf_name, http_client,
+        block_status_codes, block_regex, test_set, skip_block_check)
+    summ = result.get("summary") or {}
+    db.add(ToolExecution(
+        tool_name="gotestwaf", target=target,
+        status="OK" if result.get("ok") else "ERROR",
+        duration_ms=int((_time.time() - t0) * 1000),
+        findings_count=summ.get("bypassed_total", 0) if result.get("ok") else 0,
+        summary=(result.get("error")
+                 or f"grade={summ.get('grade')} detection={summ.get('detection_score')}% "
+                    f"fp={summ.get('false_positive_rate')}% "
+                    f"bypassed={summ.get('bypassed_total')}")[:500]))
+    await db.commit()
+    return result
+
+
+@app.post("/firewall/effectiveness")
+async def firewall_effectiveness(target: str, http_client: str = "gohttp",
+                                 block_status_codes: Optional[str] = None,
+                                 block_regex: Optional[str] = None,
+                                 test_set: Optional[str] = None,
+                                 db: AsyncSession = Depends(get_db)):
+    """WAF-effectiveness mode: a single graded assessment of how strong a WAF is.
+
+    Pipeline: (1) detect + fingerprint the WAF (wafw00f + native) to name it and
+    confirm something is actually in front of the target; (2) score it with GoTestWAF
+    (feeding the detected name); (3) assemble one honest verdict + grade + weakest
+    categories + sample bypasses + recommendations, and render a Markdown report.
+
+    This is the WAF-focused counterpart to /orchestrate, allowed under SCAN_MODE=waf.
+    Detection-only throughout."""
+    import json as _json_eff
+    await _guard(db, "waf-effectiveness", target)
+    from app.services.waf import detect_protection
+    from app.tools.wafw00f_adapter import Wafw00fAdapter
+    from app.tools.gotestwaf_adapter import GoTestWafAdapter
+    from app.services.report_generator import render_waf_effectiveness_md
+    t0 = _time.time()
+
+    # 1) Detect / fingerprint — name the WAF so the scorer labels its report.
+    ww = await asyncio.to_thread(Wafw00fAdapter(scope_guard).execute, target)
+    native = await asyncio.to_thread(detect_protection, target)
+    ww_names = [d["waf"] for d in ww.get("detected", [])] if ww.get("ok") else []
+    native_names = native.get("detected", []) if not native.get("error") else []
+    names = sorted(set(ww_names) | set(native_names))
+    protected = bool(names) or native.get("canary_reacted", False)
+    waf_name = names[0] if names else "generic"
+
+    # 2) Score.
+    gtw = await asyncio.to_thread(
+        GoTestWafAdapter(scope_guard).execute, target, waf_name, http_client,
+        block_status_codes, block_regex, test_set, False)
+
+    # 3) Assemble one verdict payload (shared shape for the renderer and the stored row).
+    summ = gtw.get("summary") or {}
+    payload = {
+        "target": target,
+        "waf": names,
+        "protected": protected,
+        "error": None if gtw.get("ok") else gtw.get("error"),
+        "grade": summ.get("grade", "n/a"),
+        "detection_score": summ.get("detection_score"),
+        "legit_pass_score": summ.get("legit_pass_score"),
+        "false_positive_rate": summ.get("false_positive_rate"),
+        "bypassed_total": summ.get("bypassed_total", 0),
+        "blanket_block": summ.get("blanket_block"),
+        "inconclusive": summ.get("inconclusive"),
+        "verdict": summ.get("verdict"),
+        "warnings": summ.get("warnings", []),
+        "recommendations": summ.get("recommendations", []),
+        "weakest_categories": (summ.get("weakest_categories") or [])[:10],
+        "top_bypassed_payloads": (summ.get("top_bypassed_payloads") or [])[:10],
+    }
+    report_md = render_waf_effectiveness_md(payload)
+
+    db.add(ToolExecution(
+        tool_name="gotestwaf-effectiveness", target=target,
+        status="OK" if gtw.get("ok") else "ERROR",
+        duration_ms=int((_time.time() - t0) * 1000),
+        findings_count=payload.get("bypassed_total", 0),
+        # Full payload (compact JSON) so GET /report can re-render the section later.
+        summary=_json_eff.dumps(payload)))
+    await db.commit()
+    return {
+        "target": target,
+        "protected": protected,
+        "waf": names,
+        "detection": {
+            "wafw00f": {"ok": ww.get("ok"), "detected": ww_names, "error": ww.get("error")},
+            "builtin": {"detected": native_names,
+                        "canary_reacted": native.get("canary_reacted")},
+        },
+        "scoring": gtw,
+        "effectiveness": payload,
+        "report_markdown": report_md,
+    }
+
+
 # --- In-tool engagement configuration (the "new target" template, served) --------
 # Set the target/scope/mode from the running tool (dashboard or API) instead of the
 # new-target.sh shell script. Writes .env (persist) AND applies in memory so it takes
@@ -2065,7 +2461,8 @@ async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=403, detail=f"Out of scope: {e}")
 
     from app.services.agents import (ReconAgent, VulnAnalysisAgent, CorrelationAgent,
-                                      ChainPlannerAgent, BypassAgent, PoCAgent, ReportAgent)
+                                      ChainPlannerAgent, BypassAgent, PoCAgent, ReportAgent,
+                                      ExploitAgent)
     from app.tools.httpx_adapter import HttpxAdapter
 
     t0 = _time.time()
@@ -2103,6 +2500,27 @@ async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
             chain_id = ca.data.chain_id
     results.append(BypassAgent().run("sqli"))
 
+    # ExploitAgent: map this host's discovered nmap services to Metasploit modules and run
+    # them in-chain. VERIFY-only (check/run, no payloads) unless exploitation is double-armed
+    # (scan_mode==exploit AND MSF_AUTO_EXPLOIT). Non-fatal: SKIPPED if no services/modules.
+    exploit_out = None
+    try:
+        from urllib.parse import urlparse as _up
+        _host = (_up(target).hostname or target).split(":")[0] if "://" in target else \
+                target.split(":")[0]
+        svc_rows = (await db.execute(
+            select(Finding).where(Finding.host == _host).order_by(Finding.id.desc()).limit(200)
+        )).scalars().all()
+        services = [{"host": f.host, "port": f.port, "service": f.service} for f in svc_rows]
+        ea = ExploitAgent().run(metasploit, services, armed=_exploit_armed())
+        results.append(ea)
+        exploit_out = ea.data
+        if ea.status == "OK" and ea.data:
+            await _persist_msf_result(db, target, ea.data.get("results", []),
+                                      armed=_exploit_armed())
+    except Exception as _e:
+        print(f"[orchestrate] exploit step skipped: {_e}", file=sys.stderr)
+
     # PoCAgent: draft + structurally validate a PoC from the freshly planned chain.
     # chain_id is set only inside the ca-success branch, so its truthiness implies
     # `ca` exists and produced a chain.
@@ -2133,9 +2551,3 @@ async def orchestrate(target: str, db: AsyncSession = Depends(get_db)):
         "agents": [{"agent": r.agent, "role": r.role, "status": r.status,
                     "summary": r.summary} for r in results],
     }
-
-
-# --- Frontend (React + Cytoscape dashboard), served at /ui ---
-_FRONTEND_DIR = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "frontend")
-if _os.path.isdir(_FRONTEND_DIR):
-    app.mount("/ui", StaticFiles(directory=_FRONTEND_DIR, html=True), name="ui")
