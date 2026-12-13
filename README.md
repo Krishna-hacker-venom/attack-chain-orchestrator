@@ -453,3 +453,19 @@ Further manual exploitation (KDBX credential recovery, XSS, session hijacking, I
 
 ## Security Note
 Rotate the Groq API key in `.env` before sharing this project or its logs, since it was exposed in a terminal screenshot during development.
+
+## Contributing
+
+Contributions are very welcome — new tool adapters, better CVE grounding, more OWASP checks,
+report formats, tests, and docs. See **[CONTRIBUTING.md](CONTRIBUTING.md)** for local setup,
+the test workflow, coding conventions, and a step-by-step guide to adding a scanner adapter.
+Look for issues labelled **`good first issue`** and **`help wanted`** to start.
+
+> This is an **authorized-testing** tool. Only point it at systems you own or have explicit
+> written permission to test. Please preserve the detection-only / HYPOTHESIS contract and the
+> safety controls in any contribution.
+
+## License
+
+> **TODO:** choose a license (e.g. MIT) and add a `LICENSE` file. Until then the code is
+> "all rights reserved" by default, which blocks reuse and contribution — see the open issue.
