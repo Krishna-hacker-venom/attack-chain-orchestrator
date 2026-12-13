@@ -465,7 +465,4 @@ Look for issues labelled **`good first issue`** and **`help wanted`** to start.
 > written permission to test. Please preserve the detection-only / HYPOTHESIS contract and the
 > safety controls in any contribution.
 
-## License
 
-> **TODO:** choose a license (e.g. MIT) and add a `LICENSE` file. Until then the code is
-> "all rights reserved" by default, which blocks reuse and contribution — see the open issue.
