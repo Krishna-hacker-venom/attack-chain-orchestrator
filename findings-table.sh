@@ -25,9 +25,10 @@ TARGET="${1:-}"
 curl -s -m20 "$B/candidate-findings" \
   | TARGET="$TARGET" FMT="$FMT" python3 -c '
 import sys, os, json, csv
+from app.services.finding_match import targets_match   # shared target-matching (tested)
 
 FMT    = os.environ.get("FMT", "table")
-TARGET = os.environ.get("TARGET", "").rstrip("/")
+TARGET = os.environ.get("TARGET", "")
 
 try:
     rows = json.load(sys.stdin)
@@ -36,9 +37,11 @@ except Exception as e:
 if not isinstance(rows, list):
     sys.exit(f"unexpected API response (not a list): {rows!r:.200}")
 
-# Filter by target client-side (robust even if the API does not filter).
+# Filter by target client-side. targets_match() normalizes host so the table behaves
+# identically for http://h, https://h, h, h/ and h/path, while keeping distinct ports
+# (localhost:3000 vs :8899) separate. Same rule the API uses.
 if TARGET:
-    rows = [r for r in rows if (r.get("target") or "").rstrip("/") == TARGET]
+    rows = [r for r in rows if targets_match(TARGET, r.get("target"))]
 
 RANK = {"High": 0, "Medium": 1, "Low": 2, "Informational": 3}
 rows.sort(key=lambda r: (RANK.get(r.get("risk"), 9), r.get("source_tool") or "",

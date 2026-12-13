@@ -191,6 +191,14 @@ print(f"  by severity: {t['by_severity']}")
 PY
 ok "wrote report.md  +  report.sarif.json"
 
+# --- 6.5) Findings as a table (auto) --------------------------------------
+hdr "FINDINGS  (candidate findings for this target, as a table)"
+if [ -x ./findings-table.sh ]; then
+  API_BASE="$B" ./findings-table.sh "$TARGET" || skip "findings table unavailable (API up on $B?)"
+else
+  skip "findings-table.sh not found — raw: curl -s '$B/candidate-findings?target=$TARGET'"
+fi
+
 hdr "DONE"
 echo -e "  Report    : $(pwd)/report.md"
-echo -e "  Findings  : curl -s '$B/candidate-findings?target=$TARGET'"
+echo -e "  Findings  : ./findings-table.sh $TARGET      (add --md or --csv for other formats)"

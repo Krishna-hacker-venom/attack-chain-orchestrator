@@ -24,6 +24,7 @@ from app.tools.nmap_adapter import NmapAdapter
 from app.services.chain_planner import ChainPlanner
 from app.services.chain_persistence import save_chain_to_db
 from app.services.finding_correlator import correlate_and_filter
+from app.services.finding_match import targets_match
 from app.services.zap_adapter import ZapAdapter
 
 
@@ -344,14 +345,14 @@ async def run_zap_scan_pipeline(scan_id: str, target: str, active: bool = True):
 @app.get("/candidate-findings")
 async def list_candidate_findings(target: str | None = None,
                                   db: AsyncSession = Depends(get_db)):
-    """List candidate findings. `target` (optional) filters to one engagement target;
-    matched tolerant of a trailing slash so http://host and http://host/ both work."""
-    stmt = select(CandidateFinding)
+    """List candidate findings. `target` (optional) filters to one engagement target,
+    matched on normalized host so the same target matches however it is written
+    (scheme, trailing slash, path, default vs explicit port) — same rule as the table."""
+    result = await db.execute(select(CandidateFinding))
+    rows = result.scalars().all()
     if target:
-        bare = target.rstrip("/")
-        stmt = stmt.where(CandidateFinding.target.in_([target, bare, bare + "/"]))
-    result = await db.execute(stmt)
-    return result.scalars().all()
+        rows = [r for r in rows if targets_match(target, r.target)]
+    return rows
 
 from pydantic import BaseModel
 from typing import Optional
