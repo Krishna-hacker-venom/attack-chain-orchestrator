@@ -10,7 +10,7 @@
 
 ---
 
-## 1. What it is (tool information)
+## 1. What it is
 
 A FastAPI service that turns a noisy pile of scanner output into a
 small, evidence-backed, validated picture of how a target could actually be attacked.
@@ -295,7 +295,7 @@ Both obey the same double-arming — check-only unless `SCAN_MODE=exploit` + `MS
 | `/validated-findings?target=<url>` | GET | The analyst-confirmed subset of findings (spec `validated_findings` table) |
 | `/correlate?target=<url>` | POST | **Correlation engine** — relate what recon observed into grounded, CVE-backed attack-path hypotheses: outdated components → the **real** CVEs that affected that exact tech+version (live NVD/OSV, generic token only — the target is never sent), and finding combinations → the attack they enable, citing the real finding IDs that imply it. The LLM only narrates; invented CVE ids are stripped. Each hypothesis persists as a `source_tool="correlation"` HYPOTHESIS and surfaces in its own section of `/report`. Also runs as a step inside `/orchestrate` |
 
-### Attack surface (spec `attack_surfaces` table)
+### Attack surface
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/attack-surfaces?target=<url>&ports=<csv>` | POST | Build the target's asset/surface map and persist a snapshot |
@@ -328,7 +328,7 @@ Both obey the same double-arming — check-only unless `SCAN_MODE=exploit` + `MS
 | `/poc/{poc_id}` | GET | Retrieve a generated PoC (`&format=json` for structured) |
 | `/bypass/suggest?category=<sqli\|xss\|...>&detail=<text>` | POST | WAF/filter bypass technique suggestions (`suggest_bypass_technique`) |
 
-### Firewall / WAF Bypass Intelligence (spec Module 6)
+### Firewall / WAF bypass intelligence
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/firewall/detect?target=<url>` | POST | `detect_protection` — passive signals + one benign canary decide whether a WAF/CDN fronts the target and name it if its fingerprint is known (the custom firewall parser) |
@@ -350,7 +350,7 @@ Both obey the same double-arming — check-only unless `SCAN_MODE=exploit` + `MS
 |---|---|---|
 | `/orchestrate?target=<url>` | POST | Run the full 8-agent roster (Recon → VulnAnalysis → **Correlation** → ChainPlanner → Bypass → **Exploit** → **PoC** → Report) against stored data for a target; persists any new chain, its PoC, grounded correlation hypotheses, and Metasploit exploit/verify results. The **Exploit** agent maps the host's discovered nmap services to Metasploit modules — verify-only unless double-armed (`SCAN_MODE=exploit` + `MSF_AUTO_EXPLOIT=true`). Correlation + Exploit steps are non-fatal (degrade to SKIPPED) |
 
-### Engagement / project management (spec Module 1)
+### Engagement / project management
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/engagement` | GET | The active engagement profile (name, scope, target, rps, mode) |
@@ -373,7 +373,7 @@ the chain becomes `FAILED`; otherwise it stays `HYPOTHESIS`.
 `candidate_findings` → `POST /chains/generate` → `attack_chains` + `chain_steps`
 → inspect with `GET /chains/{id}` → validate steps with `PATCH`.
 
-## Spec coverage (vs. the original "AI Attack Chain Orchestrator — Full Documentation")
+## Module coverage
 
 | Spec area | Status |
 |---|---|
@@ -404,7 +404,7 @@ host is re-scope-checked, and the engagement rate cap applies. This is intended 
 engagements where exploitation is in scope** — a fired exploit can crash the target service.
 SQLMap `--dump`/`--os-shell` and Commix OS-command execution remain out of scope.
 
-*Environment notes:* `whatweb`'s packaged binary on this host is incomplete, so `/scan/whatweb`
+*Environment notes:* if the system `whatweb` binary is unavailable or incomplete, `/scan/whatweb`
 transparently falls back to a built-in HTTP fingerprinter (`engine: "builtin"`). `masscan` needs
 `CAP_NET_RAW` (`sudo setcap cap_net_raw,cap_net_admin+eip $(command -v masscan)`) to actually
 sweep; without it the route returns a clear privilege error instead of failing.
@@ -433,26 +433,28 @@ sweep; without it the route returns a clear privilege error instead of failing.
   the run warns that the report is **PARTIAL** and tells you to re-run with a longer wait,
   rather than silently reporting a half-finished scan as if it were complete.
 
-## Known Operational Gotchas
-1. **Never restart uvicorn while a ZAP scan is in progress.** ZAP keeps running independently; orphaned scans pile up and slow down/stall future scans. If this happens, reset ZAP with:
-   ```bash
-   curl -s "http://localhost:8090/JSON/core/action/newSession/?name=&overwrite=true"
-   ```
-2. There is a single entrypoint: the root `main.py` (`uvicorn main:app`). The old stale `app/main.py` duplicate has been removed — do not recreate it.
-3. All blocking calls inside async endpoints/background tasks must use `await asyncio.to_thread(...)`.
-4. New SQLAlchemy model fields require manual `DROP TABLE` + recreate (no auto-migration).
-5. Always `python3 -m py_compile <file>.py` after manual edits before restarting.
-6. Server restart: `pkill -f uvicorn; sleep 2; uvicorn main:app --host 0.0.0.0 --port 8000 --reload`
+## Troubleshooting
 
-## Manual Validation (Juice Shop)
-As a real-world validation of the AI-suggested chain, the following was manually confirmed:
-- **Finding #9** (CSP Header Not Set) — validated via curl, no CSP header on `/` and `/sitemap.xml`
-- **Finding #15** (Directory Listing Enabled) — discovered via `robots.txt` → `/ftp` directory listing exposing sensitive files (a known Juice Shop CTF challenge area, not introduced by this tool)
+- **A ZAP scan fails with a cryptic `400` / `URL_NOT_FOUND`, or newly scanned targets don't
+  appear in results.** ZAP's embedded session database can grow very large and stop persisting
+  messages over a long-running daemon. Reset it to a fresh session:
+  ```bash
+  ./reset-zap.sh    # stops ZAP, clears the oversized session, restarts it clean
+  ```
+- **Don't restart the API while a ZAP scan is running.** ZAP continues independently, and
+  orphaned scans can pile up and slow future scans. Watch progress via `/scan/zap/{id}` and let
+  a scan finish before restarting.
+- **Schema changes.** Tables are auto-created on startup; adding fields to existing models
+  currently requires recreating the affected tables (there are no automatic migrations yet).
 
-Further manual exploitation (KDBX credential recovery, XSS, session hijacking, IDOR) was intentionally **not pursued further** — out of scope for this project; can be revisited in a future live-environment testing exercise.
+## Security
 
-## Security Note
-Rotate the Groq API key in `.env` before sharing this project or its logs, since it was exposed in a terminal screenshot during development.
+- Secrets live in `.env`, which is git-ignored — never commit real keys, and rotate any key
+  that may have been exposed.
+- Scan findings are sent to the configured LLM to plan the chain. Set `ALLOW_EXTERNAL_LLM=false`
+  with a local model to keep them on-machine (see § LLM Configuration).
+- The API binds to `127.0.0.1` and supports an optional `API_TOKEN`. Only test systems you are
+  authorized to test.
 
 ## Contributing
 
@@ -464,5 +466,3 @@ Look for issues labelled **`good first issue`** and **`help wanted`** to start.
 > This is an **authorized-testing** tool. Only point it at systems you own or have explicit
 > written permission to test. Please preserve the detection-only / HYPOTHESIS contract and the
 > safety controls in any contribution.
-
-
